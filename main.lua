@@ -142,8 +142,8 @@ local THEME = {
 	},
 	file = "MusicBot_Settings.json",
 	current = "Midnight",
-	properties = {},
-	strokes = {},
+	properties = setmetatable({}, {__mode = "k"}),
+	strokes = setmetatable({}, {__mode = "k"}),
 	buttons = {},
 	names = {"Midnight", "Ocean", "Sunset", "Aurora", "Mono", "Light"},
 	backendControls = {},
@@ -288,7 +288,14 @@ local function make(class, props, parent)
 		local statefulText = property == "TextColor3"
 			and (props.Name == "StatusLabel" or props.Name == "StatusPillText" or props.Name == "ServerPillText")
 		if token and not statefulText then
-			THEME.properties[inst] = THEME.properties[inst] or {}
+			if not THEME.properties[inst] then
+				THEME.properties[inst] = {}
+				pcall(function()
+					inst.Destroying:Connect(function()
+						THEME.properties[inst] = nil
+					end)
+				end)
+			end
 			THEME.properties[inst][property] = token
 		end
 	end
@@ -307,7 +314,14 @@ local function stroke(color, thick, trans, parent)
 		trans = 0.72 + (trans or 0) * 0.25
 	end
 	local result = make("UIStroke", {Color = color, Thickness = thick or 1, Transparency = trans or 0, ApplyStrokeMode = Enum.ApplyStrokeMode.Border}, parent)
-	if themeToken then THEME.strokes[result] = themeToken end
+	if themeToken then
+		THEME.strokes[result] = themeToken
+		pcall(function()
+			result.Destroying:Connect(function()
+				THEME.strokes[result] = nil
+			end)
+		end)
+	end
 	return result
 end
 
@@ -468,12 +482,36 @@ local screenGui = make("ScreenGui", {
 	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 }, parentGui)
 
-local currentSongData   = nil
-local pythonRunning     = false
-local songQueue         = {}
-local isPlaying         = false
-local isPaused          = false
-local playbackMonitor   = nil
+local env = getgenv and getgenv() or _G
+if env.MusicBotCleanup then env.MusicBotCleanup() end
+
+local alive, connections = true, {}
+local function track(signal, fn)
+	local c = signal:Connect(fn)
+	table.insert(connections, c)
+	return c
+end
+
+env.MusicBotCleanup = function()
+	alive = false
+	for _, c in ipairs(connections) do
+		pcall(function() c:Disconnect() end)
+	end
+	pcall(function() screenGui:Destroy() end)
+	pcall(function()
+		if vcController and vcController.Parent then
+			vcController:Destroy()
+		end
+	end)
+end
+
+local currentSongData    = nil
+local pythonRunning      = false
+local songQueue          = {}
+local isPlaying          = false
+local isPaused           = false
+local playbackMonitor    = nil
+local playbackGeneration = 0
 local serviceMode       = "spotify"
 local playbackElapsed   = 0
 local isMiniMode        = false
@@ -1452,14 +1490,14 @@ local function makeSlider(parent, y, initial, onChange, onCommit)
 		Size = UDim2.new(1, -28, 0, 22), Position = UDim2.new(0, 14, 0, y),
 		BackgroundTransparency = 1, Active = true, ZIndex = 103,
 	}, parent)
-	local track = make("Frame", {
+	local sliderTrack = make("Frame", {
 		Size = UDim2.new(1, 0, 0, 6), Position = UDim2.new(0, 0, 0.5, -3),
 		BackgroundColor3 = C.surfacePop, BorderSizePixel = 0, ZIndex = 103,
 	}, zone)
-	corner(RADIUS.pill, track)
+	corner(RADIUS.pill, sliderTrack)
 	local fill = make("Frame", {
 		Size = UDim2.new(initial, 0, 1, 0), BackgroundColor3 = currentAccent, BorderSizePixel = 0, ZIndex = 104,
-	}, track)
+	}, sliderTrack)
 	corner(RADIUS.pill, fill)
 	local knob = make("Frame", {
 		Size = UDim2.new(0, 14, 0, 14), Position = UDim2.new(1, -7, 0.5, -7),
@@ -1470,9 +1508,9 @@ local function makeSlider(parent, y, initial, onChange, onCommit)
 
 	local dragging, value = false, initial
 	local function setFromX(x)
-		local width = track.AbsoluteSize.X
+		local width = sliderTrack.AbsoluteSize.X
 		if width <= 0 then return end
-		value = math.clamp((x - track.AbsolutePosition.X) / width, 0, 1)
+		value = math.clamp((x - sliderTrack.AbsolutePosition.X) / width, 0, 1)
 		fill.Size = UDim2.new(value, 0, 1, 0)
 		onChange(value)
 	end
@@ -1482,12 +1520,12 @@ local function makeSlider(parent, y, initial, onChange, onCommit)
 			setFromX(input.Position.X)
 		end
 	end)
-	UserInputService.InputChanged:Connect(function(input)
+	track(UserInputService.InputChanged, function(input)
 		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
 			setFromX(input.Position.X)
 		end
 	end)
-	UserInputService.InputEnded:Connect(function(input)
+	track(UserInputService.InputEnded, function(input)
 		if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
 			dragging = false
 			if onCommit then onCommit(value) end
@@ -1907,13 +1945,13 @@ THEME.bindViewport = function()
 	end
 	local camera = workspace.CurrentCamera
 	if camera then
-		THEME.viewportConnection = camera:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+		THEME.viewportConnection = track(camera:GetPropertyChangedSignal("ViewportSize"), function()
 			THEME.updateModalSize(true)
 		end)
 	end
 end
 THEME.bindViewport()
-workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(THEME.bindViewport)
+track(workspace:GetPropertyChangedSignal("CurrentCamera"), THEME.bindViewport)
 
 btnAddWL.MouseButton1Click:Connect(function()
 	local newName = wlInputBox.Text:match("^%s*(.-)%s*$") or ""
@@ -1981,7 +2019,7 @@ local function enableDragging(dragHandle, targetFrame, onDragCallback)
 			isDragging = false
 		end
 	end)
-	UserInputService.InputChanged:Connect(function(input)
+	track(UserInputService.InputChanged, function(input)
 		if isDragging and input.UserInputType == Enum.UserInputType.MouseMovement then
 			local delta = input.Position - dragStart
 			local newPos = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
@@ -2015,37 +2053,39 @@ local glowLevel = 0
 local isScrubbing = false
 local scrubInputType = nil
 local scrubOriginalPosition = 0
-RunService.RenderStepped:Connect(function(dt)
+track(RunService.RenderStepped, function(dt)
 	local active = isPlaying and not isPaused
 	if active then eqTick = eqTick + dt end
 
-	local mirror = THEME.options.visStyle == "Mirror"
-	local energy = 0
-	for i, bar in ipairs(eqBars) do
-		local target = 4
-		if active then
-			local v = (math.sin(eqTick * 7 + i * 0.9) * 0.5 + 0.5) * 0.55 + (math.sin(eqTick * 11 - i * 1.7) * 0.5 + 0.5) * 0.45
-			target = 4 + v * 54
+	if isGuiVisible and not isMiniMode then
+		local mirror = THEME.options.visStyle == "Mirror"
+		local energy = 0
+		for i, bar in ipairs(eqBars) do
+			local target = 4
+			if active then
+				local v = (math.sin(eqTick * 7 + i * 0.9) * 0.5 + 0.5) * 0.55 + (math.sin(eqTick * 11 - i * 1.7) * 0.5 + 0.5) * 0.45
+				target = 4 + v * 54
+			end
+			eqHeights[i] = eqHeights[i] + (target - eqHeights[i]) * math.min(1, dt * 12)
+			local h = math.max(4, math.floor(eqHeights[i]))
+			energy = energy + (h - 4) / 54
+			bar.Size = UDim2.new(0, 4, 0, h)
+			if mirror then
+				bar.Position = UDim2.new(0, (i - 1) * 8, 0.5, -math.floor(h / 2))
+			else
+				bar.Position = UDim2.new(0, (i - 1) * 8, 1, -h)
+			end
+			bar.BackgroundTransparency = active and math.clamp(0.55 - (h / 60) * 0.5, 0, 0.6) or 0.65
 		end
-		eqHeights[i] = eqHeights[i] + (target - eqHeights[i]) * math.min(1, dt * 12)
-		local h = math.max(4, math.floor(eqHeights[i]))
-		energy = energy + (h - 4) / 54
-		bar.Size = UDim2.new(0, 4, 0, h)
-		if mirror then
-			bar.Position = UDim2.new(0, (i - 1) * 8, 0.5, -math.floor(h / 2))
-		else
-			bar.Position = UDim2.new(0, (i - 1) * 8, 1, -h)
-		end
-		bar.BackgroundTransparency = active and math.clamp(0.55 - (h / 60) * 0.5, 0, 0.6) or 0.65
-	end
-	energy = energy / #eqBars
+		energy = energy / #eqBars
 
-	local glowTarget = (THEME.options.beatGlow and active) and energy or 0
-	glowLevel = glowLevel + (glowTarget - glowLevel) * math.min(1, dt * 10)
-	local pad = 8 + glowLevel * 8
-	artGlow.Size = UDim2.new(0, 190 + pad * 2, 0, 190 + pad * 2)
-	artGlow.Position = UDim2.new(0, -pad, 0, -pad)
-	artGlow.BackgroundTransparency = 0.93 - glowLevel * 0.35
+		local glowTarget = (THEME.options.beatGlow and active) and energy or 0
+		glowLevel = glowLevel + (glowTarget - glowLevel) * math.min(1, dt * 10)
+		local pad = 8 + glowLevel * 8
+		artGlow.Size = UDim2.new(0, 190 + pad * 2, 0, 190 + pad * 2)
+		artGlow.Position = UDim2.new(0, -pad, 0, -pad)
+		artGlow.BackgroundTransparency = 0.93 - glowLevel * 0.35
+	end
 
 	if marquee.overflow > 1 then
 		marquee.t = marquee.t + dt
@@ -2216,7 +2256,7 @@ btnMini.MouseButton1Click:Connect(function() toggleMiniPlayer(true) end)
 miniExpandBtn.MouseButton1Click:Connect(function() toggleMiniPlayer(false) end)
 restoreBadge.MouseButton1Click:Connect(function() setGuiVisible(true) end)
 
-UserInputService.InputBegan:Connect(function(input, gp)
+track(UserInputService.InputBegan, function(input, gp)
 	if gp then return end
 	if input.KeyCode == CONFIG.toggleKey then
 		setGuiVisible(not isGuiVisible)
@@ -2354,6 +2394,7 @@ local function setTransportUI(state)
 end
 
 local function launchSong(s)
+	playbackGeneration = playbackGeneration + 1
 	setNowPlaying(s)
 	setStatus("Playing: " .. (s.title or "Song"), C.success)
 	local playUrl = CONFIG.pythonServer .. ENDPOINTS.play .. "?path=" .. HttpService:UrlEncode(s.path)
@@ -2361,21 +2402,28 @@ local function launchSong(s)
 	if duration and duration > 0 then
 		playUrl = playUrl .. "&duration=" .. HttpService:UrlEncode(tostring(duration))
 	end
-	local ok = pcall(function()
+	local ok, res = pcall(function()
 		return game:HttpGet(playUrl)
 	end)
-	if ok then
+	local decoded, data
+	if ok and res then
+		decoded, data = pcall(function() return HttpService:JSONDecode(res) end)
+	end
+	local hasError = not ok or not decoded or not data or (type(data) == "table" and data.error)
+	if not hasError then
 		isPlaying = true
 		isPaused  = false
 		playbackElapsed = 0
 		setTransportUI("playing")
 		startPlaybackMonitor()
+		return true
 	else
 		isPlaying = false
 		setTransportUI("error")
-		setStatus("Failed to play song", C.error)
+		local errMsg = (type(data) == "table" and data.error) or "Failed to play song"
+		setStatus("Playback error: " .. tostring(errMsg), C.error)
+		return false
 	end
-	return ok
 end
 
 local function moveSongInQueue(index, offset)
@@ -2445,7 +2493,12 @@ function updateQueueUI()
 		corner(RADIUS.pill, upButton)
 		pressable(upButton, 0.88)
 		upButton.TextTransparency = i > 1 and 0 or 0.65
-		upButton.MouseButton1Click:Connect(function() moveSongInQueue(queueIndex, -1) end)
+		upButton.MouseButton1Click:Connect(function()
+			local actualIndex = table.find(songQueue, song)
+			if actualIndex and actualIndex > 1 then
+				moveSongInQueue(actualIndex, -1)
+			end
+		end)
 
 		local downButton = make("TextButton", {
 			Name = "MoveDownBtn", Size = UDim2.new(0, 22, 0, 22),
@@ -2457,13 +2510,18 @@ function updateQueueUI()
 		corner(RADIUS.pill, downButton)
 		pressable(downButton, 0.88)
 		downButton.TextTransparency = i < #songQueue and 0 or 0.65
-		downButton.MouseButton1Click:Connect(function() moveSongInQueue(queueIndex, 1) end)
+		downButton.MouseButton1Click:Connect(function()
+			local actualIndex = table.find(songQueue, song)
+			if actualIndex and actualIndex < #songQueue then
+				moveSongInQueue(actualIndex, 1)
+			end
+		end)
 
 		pb.MouseButton1Click:Connect(function()
 			if not THEME.requireBackend() then return end
-			local s = songQueue[queueIndex]
-			if not s then return end
-			table.remove(songQueue, queueIndex)
+			local actualIndex = table.find(songQueue, song)
+			if not actualIndex then return end
+			local s = table.remove(songQueue, actualIndex)
 			updateQueueUI()
 			launchSong(s)
 		end)
@@ -2479,7 +2537,9 @@ function updateQueueUI()
 		hover(rb, C.surfacePop, Color3.fromRGB(190, 50, 50), C.textMuted, C.white)
 		rb.MouseButton1Click:Connect(function()
 			if not THEME.requireBackend() then return end
-			table.remove(songQueue, queueIndex)
+			local actualIndex = table.find(songQueue, song)
+			if not actualIndex then return end
+			table.remove(songQueue, actualIndex)
 			updateQueueUI()
 			setStatus("Removed track from queue", C.warn)
 		end)
@@ -2552,12 +2612,11 @@ THEME.registerBackendControl = function(instance)
 end
 
 THEME.requireBackend = function()
-	local available = isPythonServerRunning()
-	THEME.setBackendAvailable(available)
-	if not available then
+	if not pythonRunning then
 		setStatus("Python offline  ·  Run: python spotify_server.py", C.error)
+		return false
 	end
-	return available
+	return true
 end
 
 for _, control in ipairs({
@@ -2584,22 +2643,28 @@ function playNextInQueue()
 end
 
 function startPlaybackMonitor()
-	if playbackMonitor then return end
+	local gen = playbackGeneration
+	if playbackMonitor then
+		pcall(function() task.cancel(playbackMonitor) end)
+		playbackMonitor = nil
+	end
 	playbackMonitor = task.spawn(function()
-		while isPlaying or isPaused do
+		while alive and (isPlaying or isPaused) and gen == playbackGeneration do
 			local ok, res = pcall(function() return game:HttpGet(CONFIG.pythonServer .. ENDPOINTS.status) end)
+			if not alive or gen ~= playbackGeneration then break end
 			local sd
 			local decoded = ok and res and pcall(function() sd = HttpService:JSONDecode(res) end)
+			if not alive or gen ~= playbackGeneration then break end
 			local st = decoded and type(sd) == "table" and sd.status or nil
 			if st then
 				local serverPosition = tonumber(sd.position)
-				if serverPosition and not isScrubbing then playbackElapsed = serverPosition end
+				if serverPosition and not isScrubbing and gen == playbackGeneration then playbackElapsed = serverPosition end
 				local serverDuration = tonumber(sd.duration)
-				if serverDuration and serverDuration > 0 and currentSongData then
+				if serverDuration and serverDuration > 0 and currentSongData and gen == playbackGeneration then
 					currentSongData.duration = serverDuration
 					timeTotalLabel.Text = formatTime(serverDuration)
 				end
-				if serverPosition and not isScrubbing then
+				if serverPosition and not isScrubbing and gen == playbackGeneration then
 					timeElapsedLabel.Text = formatTime(serverPosition)
 					local duration = getDuration()
 					if duration then
@@ -2609,30 +2674,39 @@ function startPlaybackMonitor()
 					end
 				end
 			end
+			if not alive or gen ~= playbackGeneration then break end
 			if st == "finished" then
-				isPlaying = false
-				isPaused  = false
-				if #songQueue > 0 then
-					task.wait(0.5)
-					playbackMonitor = nil
-					playNextInQueue()
-					return
-				else
-					setTransportUI("idle")
-					setIdleUI()
-					setStatus("Finished playing", C.success)
+				if gen == playbackGeneration then
+					isPlaying = false
+					isPaused  = false
+					if #songQueue > 0 then
+						task.wait(0.5)
+						if alive and gen == playbackGeneration then
+							playbackMonitor = nil
+							playNextInQueue()
+							return
+						end
+					else
+						setTransportUI("idle")
+						setIdleUI()
+						setStatus("Finished playing", C.success)
+					end
 				end
 				break
 			elseif st == "stopped" then
-				isPlaying = false
-				isPaused  = false
-				setTransportUI("idle")
-				setIdleUI()
+				if gen == playbackGeneration then
+					isPlaying = false
+					isPaused  = false
+					setTransportUI("idle")
+					setIdleUI()
+				end
 				break
 			end
 			task.wait(1)
 		end
-		playbackMonitor = nil
+		if gen == playbackGeneration then
+			playbackMonitor = nil
+		end
 	end)
 end
 
@@ -2666,42 +2740,16 @@ local function safeSendChat(msg)
 	end)
 end
 
-local function isPlayerWhitelisted(speaker, speakerPlayer)
-	if not speaker and not speakerPlayer then return false end
-	local sName = tostring(speaker or ""):lower():match("^%s*(.-)%s*$")
-
-	if player then
-		if speakerPlayer and speakerPlayer == player then return true end
-		if sName == player.Name:lower() or sName == player.DisplayName:lower() then return true end
-		if tonumber(speaker) and tonumber(speaker) == player.UserId then return true end
+local function isPlayerWhitelisted(_, p)
+	if not p and type(_) == "string" then
+		p = Players:FindFirstChild(_)
 	end
-
-	if not speakerPlayer and sName ~= "" then
-		speakerPlayer = Players:FindFirstChild(sName)
-		if not speakerPlayer and tonumber(speaker) then
-			speakerPlayer = Players:GetPlayerByUserId(tonumber(speaker))
-		end
-		if not speakerPlayer then
-			for _, p in ipairs(Players:GetPlayers()) do
-				if p.Name:lower() == sName or p.DisplayName:lower() == sName then
-					speakerPlayer = p
-					break
-				end
-			end
-		end
-	end
-
-	if speakerPlayer and player and speakerPlayer == player then return true end
-
-	for _, n in ipairs(CONFIG.whitelist) do
-		local entry = tostring(n):lower():match("^%s*(.-)%s*$")
-		if entry ~= "" then
-			if sName == entry then return true end
-			if speakerPlayer then
-				if speakerPlayer.Name:lower() == entry then return true end
-				if speakerPlayer.DisplayName:lower() == entry then return true end
-				if tostring(speakerPlayer.UserId) == entry then return true end
-			end
+	if not p then return false end
+	if p == player then return true end
+	for _, entry in ipairs(CONFIG.whitelist) do
+		local value = tostring(entry):lower()
+		if value == p.Name:lower() or value == tostring(p.UserId) then
+			return true
 		end
 	end
 	return false
@@ -2719,37 +2767,49 @@ function playSong()
 		setTransportUI("playing")
 		setStatus("Resumed: " .. (currentSongData.title or ""), C.success)
 
-		local ok = pcall(function() return game:HttpGet(CONFIG.pythonServer .. ENDPOINTS.resume) end)
-		if not ok then
+		local ok, res = pcall(function() return game:HttpGet(CONFIG.pythonServer .. ENDPOINTS.resume) end)
+		local decoded, data
+		if ok and res then
+			decoded, data = pcall(function() return HttpService:JSONDecode(res) end)
+		end
+		local hasError = not ok or (decoded and type(data) == "table" and data.error)
+		if hasError then
 			setStatus("Failed to resume", C.error)
 			isPaused  = true
 			isPlaying = false
 			setTransportUI("paused")
 		else
+			playbackGeneration = playbackGeneration + 1
 			startPlaybackMonitor()
 		end
 		return
 	end
-
-	isPlaying = true
-	isPaused  = false
-	playbackElapsed = 0
-	setTransportUI("playing")
-	setStatus("Playing: " .. (currentSongData.title or ""), C.success)
 
 	local playUrl = CONFIG.pythonServer .. ENDPOINTS.play .. "?path=" .. HttpService:UrlEncode(currentSongData.path)
 	local duration = tonumber(currentSongData.duration)
 	if duration and duration > 0 then
 		playUrl = playUrl .. "&duration=" .. HttpService:UrlEncode(tostring(duration))
 	end
-	local ok = pcall(function()
+	local ok, res = pcall(function()
 		return game:HttpGet(playUrl)
 	end)
-	if not ok then
-		setStatus("Failed to play", C.error)
+	local decoded, data
+	if ok and res then
+		decoded, data = pcall(function() return HttpService:JSONDecode(res) end)
+	end
+	local hasError = not ok or not decoded or not data or (type(data) == "table" and data.error)
+	if hasError then
+		local errMsg = (type(data) == "table" and data.error) or "Failed to play"
+		setStatus("Playback error: " .. tostring(errMsg), C.error)
 		isPlaying = false
 		setTransportUI("error")
 	else
+		isPlaying = true
+		isPaused  = false
+		playbackElapsed = 0
+		setTransportUI("playing")
+		setStatus("Playing: " .. (currentSongData.title or ""), C.success)
+		playbackGeneration = playbackGeneration + 1
 		startPlaybackMonitor()
 	end
 end
@@ -2874,14 +2934,14 @@ progTrack.InputBegan:Connect(function(input)
 	updateSeekPreview(input.Position.X)
 end)
 
-UserInputService.InputChanged:Connect(function(input)
+track(UserInputService.InputChanged, function(input)
 	if not isScrubbing then return end
 	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
 		updateSeekPreview(input.Position.X)
 	end
 end)
 
-UserInputService.InputEnded:Connect(function(input)
+track(UserInputService.InputEnded, function(input)
 	if not isScrubbing or input.UserInputType ~= scrubInputType then return end
 	isScrubbing = false
 	seekTip.Visible = false
@@ -2889,6 +2949,7 @@ UserInputService.InputEnded:Connect(function(input)
 end)
 
 function stopSong()
+	playbackGeneration = playbackGeneration + 1
 	if not THEME.requireBackend() then return end
 	pcall(function() game:HttpGet(CONFIG.pythonServer .. ENDPOINTS.stop) end)
 	isScrubbing = false
@@ -2902,6 +2963,7 @@ function stopSong()
 end
 
 function skipSong()
+	playbackGeneration = playbackGeneration + 1
 	if not THEME.requireBackend() then return end
 	pcall(function() game:HttpGet(CONFIG.pythonServer .. ENDPOINTS.stop) end)
 	task.wait(0.2)
@@ -2938,7 +3000,7 @@ function searchAndPlaySong(query)
 		return
 	end
 
-	if isPlaying then
+	if isPlaying or isPaused then
 		addToQueue(sd)
 		setStatus("Added '" .. (sd.title or "Song") .. "' to queue (#" .. #songQueue .. ")", C.success)
 		pcall(function() safeSendChat("Added " .. (sd.title or "Song") .. " to the queue.") end)
@@ -2995,14 +3057,16 @@ function callPythonBackend(rawInput)
 		local sd
 		local dok = pcall(function() sd = HttpService:JSONDecode(result) end)
 		if dok and sd and not sd.error then
-			if isPlaying then
+			if isPlaying or isPaused then
 				addToQueue(sd)
 				setStatus((sd.title or "Song") .. " added to queue (#" .. #songQueue .. ")", C.success)
 				pcall(function() safeSendChat("Added " .. (sd.title or "Song") .. " to the queue.") end)
 			else
 				setNowPlaying(sd)
-				setTransportUI("idle")
-				setStatus("Loaded: " .. (sd.title or "Song") .. " — press Play", C.success)
+				setStatus("Playing: " .. (sd.title or "Song"), C.success)
+				pcall(function() safeSendChat("Playing: " .. (sd.title or "Song")) end)
+				task.wait(0.2)
+				playSong()
 			end
 			return true
 		else
@@ -3080,106 +3144,50 @@ local function handleChatCommand(speaker, message, speakerPlayer)
 	end
 end
 
+local processedMsgCache = {}
+
 local function processIncomingChatMessage(speakerName, messageText, playerObj)
 	messageText = tostring(messageText or ""):match("^%s*(.-)%s*$") or ""
 	if messageText == "" then return end
 	if messageText:sub(1, 1) ~= "!" then return end
 
-	local dedupeKey = tostring(speakerName) .. ":" .. messageText .. ":" .. tostring(math.floor(tick() * 3))
-	if processedMsgCache[dedupeKey] then return end
-	processedMsgCache[dedupeKey] = true
-	task.delay(1.5, function() processedMsgCache[dedupeKey] = nil end)
-
 	handleChatCommand(speakerName, messageText, playerObj)
 end
 
+local isLegacyChat = false
 pcall(function()
-	if TextChatService then
-		TextChatService.MessageReceived:Connect(function(textMsg)
-			if not textMsg then return end
-			local senderObj = nil
-			if textMsg.TextSource then
-				senderObj = Players:GetPlayerByUserId(textMsg.TextSource.UserId)
-			end
-			local sName = senderObj and senderObj.Name or (textMsg.TextSource and tostring(textMsg.TextSource.UserId)) or ""
-			processIncomingChatMessage(sName, textMsg.Text, senderObj)
+	isLegacyChat = (TextChatService.ChatVersion == Enum.ChatVersion.LegacyChatService)
+end)
+
+if not isLegacyChat and TextChatService then
+	track(TextChatService.MessageReceived, function(textMsg)
+		if not textMsg then return end
+		local msgId = textMsg.MessageId
+		if msgId and msgId ~= "" then
+			if processedMsgCache[msgId] then return end
+			processedMsgCache[msgId] = true
+			task.delay(10, function() processedMsgCache[msgId] = nil end)
+		end
+
+		local senderObj = nil
+		if textMsg.TextSource then
+			senderObj = Players:GetPlayerByUserId(textMsg.TextSource.UserId)
+		end
+		local sName = senderObj and senderObj.Name or (textMsg.TextSource and tostring(textMsg.TextSource.UserId)) or ""
+		processIncomingChatMessage(sName, textMsg.Text, senderObj)
+	end)
+else
+	local function hookPlayerChat(p)
+		track(p.Chatted, function(msg)
+			processIncomingChatMessage(p.Name, msg, p)
 		end)
 	end
-end)
 
-pcall(function()
-	if TextChatService then
-		local function hookChannel(ch)
-			if ch:IsA("TextChannel") then
-				ch.MessageReceived:Connect(function(textMsg)
-					if not textMsg then return end
-					local senderObj = nil
-					if textMsg.TextSource then
-						senderObj = Players:GetPlayerByUserId(textMsg.TextSource.UserId)
-					end
-					local sName = senderObj and senderObj.Name or (textMsg.TextSource and tostring(textMsg.TextSource.UserId)) or ""
-					processIncomingChatMessage(sName, textMsg.Text, senderObj)
-				end)
-			end
-		end
-
-		local tc = TextChatService:FindFirstChild("TextChannels")
-		if tc then
-			for _, ch in ipairs(tc:GetChildren()) do hookChannel(ch) end
-			tc.ChildAdded:Connect(hookChannel)
-		end
+	for _, p in ipairs(Players:GetPlayers()) do
+		hookPlayerChat(p)
 	end
-end)
-
-pcall(function()
-	if TextChatService then
-		local oldCallback = TextChatService.OnIncomingMessage
-		TextChatService.OnIncomingMessage = function(textMsg)
-			if textMsg and textMsg.Text and textMsg.TextSource then
-				task.spawn(function()
-					local senderObj = Players:GetPlayerByUserId(textMsg.TextSource.UserId)
-					local sName = senderObj and senderObj.Name or tostring(textMsg.TextSource.UserId)
-					processIncomingChatMessage(sName, textMsg.Text, senderObj)
-				end)
-			end
-			if oldCallback then
-				return oldCallback(textMsg)
-			end
-		end
-	end
-end)
-
-local function hookPlayerChat(p)
-	p.Chatted:Connect(function(msg)
-		processIncomingChatMessage(p.Name, msg, p)
-	end)
+	track(Players.PlayerAdded, hookPlayerChat)
 end
-
-for _, p in ipairs(Players:GetPlayers()) do
-	pcall(hookPlayerChat, p)
-end
-Players.PlayerAdded:Connect(function(p)
-	pcall(hookPlayerChat, p)
-end)
-
-pcall(function()
-	local chatEvents = ReplicatedStorage:FindFirstChild("DefaultChatSystemChatEvents")
-	if chatEvents then
-		local onMsg = chatEvents:FindFirstChild("OnMessageDoneFiltering")
-		if onMsg and onMsg:IsA("RemoteEvent") then
-			onMsg.OnClientEvent:Connect(function(data)
-				if data and type(data) == "table" then
-					local sName = data.FromSpeaker or ""
-					local mText = data.Message or ""
-					if sName ~= "" and mText ~= "" then
-						local senderObj = Players:FindFirstChild(sName)
-						processIncomingChatMessage(sName, mText, senderObj)
-					end
-				end
-			end)
-		end
-	end
-end)
 
 
 -- Anti Voice Chat Ban
@@ -3409,7 +3417,7 @@ local function vcCreateController()
 	end)
 
 	if voiceChatInternal then
-		vcStateConnection = voiceChatInternal.StateChanged:Connect(function()
+		vcStateConnection = track(voiceChatInternal.StateChanged, function()
 			vcState.muted = vcIsPublishPaused()
 			vcSyncIcon()
 		end)
@@ -3700,7 +3708,7 @@ refreshMarquee()
 popIn()
 
 task.spawn(function()
-	while true do
+	while alive do
 		local available = isPythonServerRunning()
 		local stateChanged = available ~= pythonRunning or not THEME.backendStatusInitialized
 		THEME.setBackendAvailable(available)
