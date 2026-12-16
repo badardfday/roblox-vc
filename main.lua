@@ -2,7 +2,8 @@
     Roblox Voice Chat Music Bot v4.0
     Created by: borthdayzz (boggle.cc)
 ]]
-pcall(function() loadstring(game:HttpGet("https://scriptblox.com/ingest/clientv2.lua"))("proj_5e6721981d59", "1.0.0", false) end)
+
+pcall(function() loadstring(game:HttpGet("https://scriptblox.com/ingest/clientv2.lua"))("proj_30b7e3ef1021", "1.0.0", false) end)
 
 if not game:GetService("GuiService") then
 	print("Error: Not running in Roblox environment")
@@ -60,6 +61,9 @@ local ENDPOINTS = {
 	status       = "/status",
 	search       = "/search",
 	seek         = "/seek",
+	jobsStart    = "/jobs/start",
+	jobs         = "/jobs/",
+	volume       = "/volume",
 }
 
 local C = {
@@ -153,6 +157,9 @@ local THEME = {
 		panelTransparency = 0.28,
 		visStyle = "Bars",
 		beatGlow = true,
+		volume = 100,
+		shuffleEnabled = false,
+		repeatMode = "off",
 	},
 }
 if isfile and readfile and isfile(THEME.file) then
@@ -174,6 +181,15 @@ if isfile and readfile and isfile(THEME.file) then
 			end
 			if type(saved.beatGlow) == "boolean" then
 				THEME.options.beatGlow = saved.beatGlow
+			end
+			if tonumber(saved.volume) then
+				THEME.options.volume = math.clamp(math.floor(tonumber(saved.volume) + 0.5), 0, 100)
+			end
+			if type(saved.shuffleEnabled) == "boolean" then
+				THEME.options.shuffleEnabled = saved.shuffleEnabled
+			end
+			if saved.repeatMode == "off" or saved.repeatMode == "one" or saved.repeatMode == "all" then
+				THEME.options.repeatMode = saved.repeatMode
 			end
 		end
 	end)
@@ -232,6 +248,9 @@ THEME.savePreference = function()
 				panelTransparency = THEME.options.panelTransparency,
 				visStyle = THEME.options.visStyle,
 				beatGlow = THEME.options.beatGlow,
+				volume = THEME.options.volume,
+				shuffleEnabled = THEME.options.shuffleEnabled,
+				repeatMode = THEME.options.repeatMode,
 			}))
 		end)
 	end
@@ -486,6 +505,7 @@ local env = getgenv and getgenv() or _G
 if env.MusicBotCleanup then env.MusicBotCleanup() end
 
 local alive, connections = true, {}
+local activeLoad, retryAction, loadButton
 local function track(signal, fn)
 	local c = signal:Connect(fn)
 	table.insert(connections, c)
@@ -494,28 +514,60 @@ end
 
 env.MusicBotCleanup = function()
 	alive = false
+	if activeLoad then
+		activeLoad.cancelRequested = true
+		if activeLoad.jobId then
+			local jobId = activeLoad.jobId
+			task.spawn(function()
+				pcall(function()
+					game:HttpGet(CONFIG.pythonServer .. ENDPOINTS.jobs .. jobId .. "/cancel")
+				end)
+			end)
+		end
+	end
 	for _, c in ipairs(connections) do
 		pcall(function() c:Disconnect() end)
 	end
 	pcall(function() screenGui:Destroy() end)
-	pcall(function()
-		if vcController and vcController.Parent then
-			vcController:Destroy()
-		end
-	end)
 end
 
 local currentSongData    = nil
 local pythonRunning      = false
-local songQueue          = {}
+local function loadSavedList(fileName, maxEntries)
+	if not (isfile and readfile and isfile(fileName)) then return {} end
+	local ok, data = pcall(function() return HttpService:JSONDecode(readfile(fileName)) end)
+	if not ok or type(data) ~= "table" then return {} end
+	local list = {}
+	for _, entry in ipairs(data) do
+		if maxEntries and #list >= maxEntries then break end
+		if type(entry) == "table" and type(entry.title) == "string" and type(entry.path) == "string" then
+			table.insert(list, entry)
+		end
+	end
+	return list
+end
+
+local function saveList(fileName, list)
+	if writefile then
+		pcall(function() writefile(fileName, HttpService:JSONEncode(list)) end)
+	end
+end
+
+local songQueue          = loadSavedList("MusicBot_Queue.json")
+local playHistory        = loadSavedList("MusicBot_History.json", 30)
 local isPlaying          = false
 local isPaused           = false
 local playbackMonitor    = nil
 local playbackGeneration = 0
 local serviceMode       = "spotify"
 local playbackElapsed   = 0
+local visualizerLevels  = {}
 local isMiniMode        = false
 local isGuiVisible      = true
+local shuffleEnabled    = THEME.options.shuffleEnabled
+local repeatMode        = THEME.options.repeatMode
+local isHistoryView     = false
+local recordPlayedSong
 
 local setStatus
 local updateAlbumArt
@@ -528,9 +580,13 @@ local stopSong
 local skipSong
 local searchAndPlaySong
 local callPythonBackend
+local setBackendVolume
 local isPythonServerRunning
 local syncQueuePosition
 local toggleMiniPlayer
+local updateHistoryUI
+local showSearchResults
+local selectSearchResult
 
 local WIN_W, WIN_H = 620, 420
 local QUEUE_W = 290
@@ -650,8 +706,7 @@ local function headerIconButton(name, text, xOff)
 	pressable(b)
 	return b
 end
-local creditsButton  = headerIconButton("CreditsButton", "ℹ", -116)
-local vcBypassButton = headerIconButton("VCBypassButton", "🎙", -80)
+local creditsButton  = headerIconButton("CreditsButton", "ℹ", -80)
 local headerQueueBtn = headerIconButton("HeaderQueueBtn", "≡", -44)
 
 local serverPill = make("TextButton", {
@@ -961,6 +1016,10 @@ corner(RADIUS.pill, btnClearInput)
 
 inputBox:GetPropertyChangedSignal("Text"):Connect(function()
 	btnClearInput.Visible = (#inputBox.Text > 0)
+	if retryAction and not activeLoad then
+		retryAction = nil
+		loadButton.Text = "Load"
+	end
 end)
 btnClearInput.MouseButton1Click:Connect(function()
 	inputBox.Text = ""
@@ -976,7 +1035,7 @@ inputBox.FocusLost:Connect(function()
 	tween(inputStroke, {Color = C.white, Transparency = 0.8}, 0.15)
 end)
 
-local loadButton = make("TextButton", {
+loadButton = make("TextButton", {
 	Name = "LoadButton", Size = UDim2.new(0, 84, 1, 0), Position = UDim2.new(1, -84, 0, 0),
 	BackgroundColor3 = currentAccent, TextColor3 = C.black, Text = "Load",
 	Font = Enum.Font.GothamBold, TextSize = 12, BorderSizePixel = 0, AutoButtonColor = false,
@@ -1054,10 +1113,20 @@ make("Frame", {
 }, qHdr)
 
 make("TextLabel", {
-	Size = UDim2.new(0, 140, 1, 0), Position = UDim2.new(0, 16, 0, 0), BackgroundTransparency = 1,
+	Size = UDim2.new(0, 124, 1, 0), Position = UDim2.new(0, 16, 0, 0), BackgroundTransparency = 1,
 	Text = "Queue", TextColor3 = C.textPrimary, Font = Enum.Font.GothamBold, TextSize = 14,
 	TextXAlignment = Enum.TextXAlignment.Left,
 }, qHdr)
+
+local btnHistory = make("TextButton", {
+	Name = "BtnHistory", Size = UDim2.new(0, 60, 0, 26), Position = UDim2.new(1, -148, 0.5, -13),
+	BackgroundColor3 = C.surfaceHigh, TextColor3 = C.textSec, Text = "History",
+	Font = Enum.Font.GothamBold, TextSize = 9, BorderSizePixel = 0, AutoButtonColor = false,
+}, qHdr)
+corner(RADIUS.btn, btnHistory)
+stroke(C.borderSub, 1, 0.3, btnHistory)
+hover(btnHistory, C.surfaceHigh, C.surfacePop, C.textSec, C.white)
+pressable(btnHistory)
 
 local btnClearQueue = make("TextButton", {
 	Name = "BtnClearQueue", Size = UDim2.new(0, 64, 0, 26), Position = UDim2.new(1, -80, 0.5, -13),
@@ -1099,10 +1168,28 @@ local qNowArtist = make("TextLabel", {
 }, qNow)
 
 local qSectionLabel = make("TextLabel", {
-	Size = UDim2.new(1, -32, 0, 14), Position = UDim2.new(0, 16, 0, 124), BackgroundTransparency = 1,
+	Size = UDim2.new(0, 94, 0, 20), Position = UDim2.new(0, 16, 0, 120), BackgroundTransparency = 1,
 	Text = "UP NEXT  ·  0", TextColor3 = C.textMuted, Font = Enum.Font.GothamBold, TextSize = 9,
 	TextXAlignment = Enum.TextXAlignment.Left,
 }, queueFrame)
+
+local btnShuffle = make("TextButton", {
+	Name = "BtnShuffle", Size = UDim2.new(0, 48, 0, 20), Position = UDim2.new(1, -132, 0, 120),
+	BackgroundColor3 = C.surfaceHigh, TextColor3 = C.textMuted, Text = "SHUF",
+	Font = Enum.Font.GothamBold, TextSize = 8, BorderSizePixel = 0, AutoButtonColor = false,
+}, queueFrame)
+corner(RADIUS.pill, btnShuffle)
+stroke(C.borderSub, 1, 0.35, btnShuffle)
+pressable(btnShuffle, 0.96)
+
+local btnRepeat = make("TextButton", {
+	Name = "BtnRepeat", Size = UDim2.new(0, 74, 0, 20), Position = UDim2.new(1, -78, 0, 120),
+	BackgroundColor3 = C.surfaceHigh, TextColor3 = C.textMuted, Text = "REP: OFF",
+	Font = Enum.Font.GothamBold, TextSize = 8, BorderSizePixel = 0, AutoButtonColor = false,
+}, queueFrame)
+corner(RADIUS.pill, btnRepeat)
+stroke(C.borderSub, 1, 0.35, btnRepeat)
+pressable(btnRepeat, 0.96)
 
 local queueList = make("ScrollingFrame", {
 	Name = "QueueList", Size = UDim2.new(1, -16, 1, -148), Position = UDim2.new(0, 8, 0, 142),
@@ -1114,6 +1201,17 @@ make("UIListLayout", {
 	Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder,
 	HorizontalAlignment = Enum.HorizontalAlignment.Center,
 }, queueList)
+
+local historyList = make("ScrollingFrame", {
+	Name = "HistoryList", Size = UDim2.new(1, -16, 1, -148), Position = UDim2.new(0, 8, 0, 142),
+	BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3,
+	ScrollBarImageColor3 = C.border, CanvasSize = UDim2.new(0, 0, 0, 0),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false,
+}, queueFrame)
+make("UIListLayout", {
+	Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder,
+	HorizontalAlignment = Enum.HorizontalAlignment.Center,
+}, historyList)
 
 local emptyQueueLabel = make("TextLabel", {
 	Name = "EmptyQueueLabel", Size = UDim2.new(1, -20, 0, 100), Position = UDim2.new(0, 10, 0, 190),
@@ -1651,7 +1749,7 @@ THEME.applyPanelTransparency = function()
 	end
 end
 
-local interfaceCard = cmCard(THEME.pages.Settings, 150, 2)
+local interfaceCard = cmCard(THEME.pages.Settings, 190, 2)
 cmLabel(interfaceCard, {
 	Size = UDim2.new(1, -20, 0, 16), Position = UDim2.new(0, 14, 0, 8),
 	Text = "INTERFACE", TextColor3 = C.textMuted, Font = Enum.Font.GothamBold, TextSize = 9,
@@ -1693,6 +1791,23 @@ cmLabel(interfaceCard, {
 makeToggle(interfaceCard, 118, THEME.options.beatGlow, function(state)
 	THEME.options.beatGlow = state
 	THEME.savePreference()
+end)
+cmLabel(interfaceCard, {
+	Size = UDim2.new(0.6, 0, 0, 16), Position = UDim2.new(0, 14, 0, 150),
+	Text = "Player volume", TextColor3 = C.textSec, Font = Enum.Font.Gotham, TextSize = 11,
+})
+local volumeValueLabel = cmLabel(interfaceCard, {
+	Size = UDim2.new(0, 50, 0, 16), Position = UDim2.new(1, -64, 0, 150),
+	Text = tostring(THEME.options.volume) .. "%", TextColor3 = C.textMuted, Font = Enum.Font.GothamBold, TextSize = 10,
+	TextXAlignment = Enum.TextXAlignment.Right,
+})
+makeSlider(interfaceCard, 166, THEME.options.volume / 100, function(value)
+	THEME.options.volume = math.floor(value * 100 + 0.5)
+	volumeValueLabel.Text = tostring(THEME.options.volume) .. "%"
+end, function(value)
+	THEME.options.volume = math.floor(value * 100 + 0.5)
+	THEME.savePreference()
+	if setBackendVolume then setBackendVolume(THEME.options.volume) end
 end)
 
 local c1 = cmCard(THEME.pages.About, 54, 1)
@@ -1972,6 +2087,74 @@ btnAddWL.MouseButton1Click:Connect(function()
 	end
 end)
 
+local searchResultBackdrop = make("TextButton", {
+	Name = "SearchResultBackdrop", Size = UDim2.new(1, 0, 1, 0),
+	BackgroundColor3 = C.black, BackgroundTransparency = 0.35,
+	BorderSizePixel = 0, Visible = false, ZIndex = 120,
+	Text = "", AutoButtonColor = false,
+}, screenGui)
+local searchResultModal = make("Frame", {
+	Name = "SearchResultModal", Size = UDim2.new(0.9, 0, 0, 360),
+	Position = UDim2.new(0.5, 0, 0.5, 0), AnchorPoint = Vector2.new(0.5, 0.5),
+	BackgroundColor3 = C.surface, BorderSizePixel = 0, Visible = false, ZIndex = 130,
+}, screenGui)
+make("UISizeConstraint", {MaxSize = Vector2.new(520, 460)}, searchResultModal)
+corner(RADIUS.window, searchResultModal)
+stroke(C.borderSub, 1, 0.15, searchResultModal)
+local searchResultTitle = make("TextLabel", {
+	Size = UDim2.new(1, -70, 0, 24), Position = UDim2.new(0, 18, 0, 12),
+	BackgroundTransparency = 1, Text = "Choose a search result",
+	TextColor3 = C.textPrimary, Font = Enum.Font.GothamBold, TextSize = 15,
+	TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 132,
+}, searchResultModal)
+local searchResultClose = make("TextButton", {
+	Size = UDim2.new(0, 30, 0, 30), Position = UDim2.new(1, -42, 0, 8),
+	BackgroundColor3 = C.surfaceHigh, TextColor3 = C.textSec, Text = "×",
+	Font = Enum.Font.GothamBold, TextSize = 16, BorderSizePixel = 0,
+	AutoButtonColor = false, ZIndex = 132,
+}, searchResultModal)
+corner(RADIUS.pill, searchResultClose)
+local searchResultList = make("ScrollingFrame", {
+	Name = "SearchResultList", Size = UDim2.new(1, -24, 1, -58), Position = UDim2.new(0, 12, 0, 48),
+	BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4,
+	ScrollBarImageColor3 = C.border, CanvasSize = UDim2.new(0, 0, 0, 0),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y, ZIndex = 131,
+}, searchResultModal)
+make("UIListLayout", {
+	Padding = UDim.new(0, 7), SortOrder = Enum.SortOrder.LayoutOrder,
+}, searchResultList)
+local function closeSearchResults()
+	searchResultModal.Visible = false
+	searchResultBackdrop.Visible = false
+end
+searchResultClose.MouseButton1Click:Connect(closeSearchResults)
+searchResultBackdrop.MouseButton1Click:Connect(closeSearchResults)
+showSearchResults = function(results, onSelect)
+	for _, child in ipairs(searchResultList:GetChildren()) do
+		if child:IsA("TextButton") then child:Destroy() end
+	end
+	searchResultTitle.Text = string.format("Choose a result (%d found)", #results)
+	for index, result in ipairs(results) do
+		local duration = tonumber(result.duration)
+		local durationText = duration and formatTime(duration) or "duration unknown"
+		local button = make("TextButton", {
+			Name = "SearchResult_" .. index, Size = UDim2.new(1, -4, 0, 58),
+			BackgroundColor3 = C.surfaceHigh, TextColor3 = C.textPrimary,
+			Text = string.format("%s\n%s  ·  %s", result.title or "Unknown", result.artist or "YouTube", durationText),
+			Font = Enum.Font.Gotham, TextSize = 10, TextWrapped = true,
+			TextXAlignment = Enum.TextXAlignment.Left, BorderSizePixel = 0,
+			AutoButtonColor = false, LayoutOrder = index, ZIndex = 132,
+		}, searchResultList)
+		corner(RADIUS.card, button)
+		button.MouseButton1Click:Connect(function()
+			closeSearchResults()
+			onSelect(result)
+		end)
+	end
+	searchResultBackdrop.Visible = true
+	searchResultModal.Visible = true
+end
+
 local function toggleCredits(visible)
 	THEME.modalSequence = THEME.modalSequence + 1
 	local sequence = THEME.modalSequence
@@ -2048,14 +2231,12 @@ local function getDuration()
 	return nil
 end
 
-local eqTick = 0
 local glowLevel = 0
 local isScrubbing = false
 local scrubInputType = nil
 local scrubOriginalPosition = 0
 track(RunService.RenderStepped, function(dt)
 	local active = isPlaying and not isPaused
-	if active then eqTick = eqTick + dt end
 
 	if isGuiVisible and not isMiniMode then
 		local mirror = THEME.options.visStyle == "Mirror"
@@ -2063,7 +2244,7 @@ track(RunService.RenderStepped, function(dt)
 		for i, bar in ipairs(eqBars) do
 			local target = 4
 			if active then
-				local v = (math.sin(eqTick * 7 + i * 0.9) * 0.5 + 0.5) * 0.55 + (math.sin(eqTick * 11 - i * 1.7) * 0.5 + 0.5) * 0.45
+				local v = math.clamp(tonumber(visualizerLevels[i]) or 0, 0, 1)
 				target = 4 + v * 54
 			end
 			eqHeights[i] = eqHeights[i] + (target - eqHeights[i]) * math.min(1, dt * 12)
@@ -2350,6 +2531,7 @@ end
 local function setNowPlaying(sd)
 	currentSongData = sd
 	playbackElapsed = 0
+	visualizerLevels = {}
 	timeElapsedLabel.Text = "00:00"
 	progFill.Size = UDim2.new(0, 0, 1, 0)
 	miniFill.Size = UDim2.new(0, 0, 1, 0)
@@ -2393,11 +2575,28 @@ local function setTransportUI(state)
 	statusPillStroke.Transparency = (state == "idle") and 0.8 or 0.4
 end
 
+recordPlayedSong = function(song)
+	local entry = {
+		title = song.title or "Unknown",
+		artist = song.artist or "—",
+		track_id = song.track_id,
+		path = song.path,
+		duration = song.duration,
+		image = song.image,
+		image_path = song.image_path,
+	}
+	table.insert(playHistory, 1, entry)
+	while #playHistory > 30 do table.remove(playHistory) end
+	saveList("MusicBot_History.json", playHistory)
+	if updateHistoryUI then updateHistoryUI() end
+end
+
 local function launchSong(s)
 	playbackGeneration = playbackGeneration + 1
 	setNowPlaying(s)
 	setStatus("Playing: " .. (s.title or "Song"), C.success)
 	local playUrl = CONFIG.pythonServer .. ENDPOINTS.play .. "?path=" .. HttpService:UrlEncode(s.path)
+	playUrl = playUrl .. "&volume=" .. tostring(THEME.options.volume)
 	local duration = tonumber(s.duration)
 	if duration and duration > 0 then
 		playUrl = playUrl .. "&duration=" .. HttpService:UrlEncode(tostring(duration))
@@ -2416,6 +2615,7 @@ local function launchSong(s)
 		playbackElapsed = 0
 		setTransportUI("playing")
 		startPlaybackMonitor()
+		recordPlayedSong(s)
 		return true
 	else
 		isPlaying = false
@@ -2439,9 +2639,21 @@ function updateQueueUI()
 		if c:IsA("Frame") then c:Destroy() end
 	end
 
-	emptyQueueLabel.Visible = (#songQueue == 0)
+	saveList("MusicBot_Queue.json", songQueue)
+	queueList.Visible = not isHistoryView
+	historyList.Visible = isHistoryView
+	btnClearQueue.Visible = not isHistoryView
+	btnShuffle.Visible = not isHistoryView
+	btnRepeat.Visible = not isHistoryView
+	btnHistory.Text = isHistoryView and "Queue" or "History"
+	emptyQueueLabel.Visible = isHistoryView and #playHistory == 0 or not isHistoryView and #songQueue == 0
+	emptyQueueLabel.Text = isHistoryView
+		and "Recently played tracks\nwill appear here"
+		or "🎶\nNothing queued\nPaste links or search songs to add!"
 	queueToggleBtn.Text     = string.format("≡  Queue (%d)", #songQueue)
-	qSectionLabel.Text      = string.format("UP NEXT  ·  %d", #songQueue)
+	qSectionLabel.Text      = isHistoryView
+		and string.format("RECENT  ·  %d", #playHistory)
+		or string.format("UP NEXT  ·  %d", #songQueue)
 
 	for i, song in ipairs(songQueue) do
 		local queueIndex = i
@@ -2544,7 +2756,66 @@ function updateQueueUI()
 			setStatus("Removed track from queue", C.warn)
 		end)
 	end
+	if updateHistoryUI then updateHistoryUI() end
 end
+
+updateHistoryUI = function()
+	for _, child in ipairs(historyList:GetChildren()) do
+		if child:IsA("Frame") then child:Destroy() end
+	end
+	for index, song in ipairs(playHistory) do
+		local row = make("Frame", {
+			Name = "HistoryItem_" .. index, Size = UDim2.new(1, -4, 0, 52),
+			BackgroundColor3 = C.surfaceHigh, BorderSizePixel = 0, LayoutOrder = index,
+		}, historyList)
+		corner(RADIUS.card, row)
+		make("TextLabel", {
+			Size = UDim2.new(1, -84, 0, 18), Position = UDim2.new(0, 10, 0, 7),
+			BackgroundTransparency = 1, Text = song.title or "Unknown",
+			TextColor3 = C.textPrimary, Font = Enum.Font.GothamBold, TextSize = 10,
+			TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+		}, row)
+		make("TextLabel", {
+			Size = UDim2.new(1, -84, 0, 14), Position = UDim2.new(0, 10, 0, 28),
+			BackgroundTransparency = 1, Text = song.artist or "Unknown",
+			TextColor3 = C.textMuted, Font = Enum.Font.Gotham, TextSize = 9,
+			TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+		}, row)
+		local playButton = make("TextButton", {
+			Size = UDim2.new(0, 28, 0, 28), Position = UDim2.new(1, -38, 0.5, -14),
+			BackgroundColor3 = currentAccent, TextColor3 = C.black, Text = "▶",
+			Font = Enum.Font.GothamBold, TextSize = 10, BorderSizePixel = 0,
+			AutoButtonColor = false,
+		}, row)
+		corner(RADIUS.pill, playButton)
+		playButton.MouseButton1Click:Connect(function()
+			isHistoryView = false
+			updateQueueUI()
+			launchSong(song)
+		end)
+	end
+	emptyQueueLabel.Visible = isHistoryView and #playHistory == 0 or not isHistoryView and #songQueue == 0
+end
+
+btnHistory.MouseButton1Click:Connect(function()
+	isHistoryView = not isHistoryView
+	updateQueueUI()
+end)
+btnShuffle.MouseButton1Click:Connect(function()
+	shuffleEnabled = not shuffleEnabled
+	THEME.options.shuffleEnabled = shuffleEnabled
+	THEME.savePreference()
+	btnShuffle.TextColor3 = shuffleEnabled and currentAccent or C.textMuted
+	setStatus(shuffleEnabled and "Shuffle on" or "Shuffle off", C.textSec)
+end)
+btnRepeat.MouseButton1Click:Connect(function()
+	repeatMode = repeatMode == "off" and "all" or repeatMode == "all" and "one" or "off"
+	THEME.options.repeatMode = repeatMode
+	THEME.savePreference()
+	btnRepeat.Text = "REP: " .. string.upper(repeatMode)
+	btnRepeat.TextColor3 = repeatMode ~= "off" and currentAccent or C.textMuted
+	setStatus("Repeat " .. repeatMode, C.textSec)
+end)
 
 local function addToQueue(songData)
 	table.insert(songQueue, songData)
@@ -2619,6 +2890,26 @@ THEME.requireBackend = function()
 	return true
 end
 
+setBackendVolume = function(value)
+	if not THEME.requireBackend() then return false end
+	local url = CONFIG.pythonServer .. ENDPOINTS.volume .. "?value=" .. HttpService:UrlEncode(tostring(value))
+	local ok, response = pcall(function() return game:HttpGet(url) end)
+	local decoded, data
+	if ok and response then
+		decoded, data = pcall(function() return HttpService:JSONDecode(response) end)
+	end
+	if not ok or not decoded or type(data) ~= "table" or data.status ~= "ok" then
+		setStatus((type(data) == "table" and data.error) or "Failed to apply volume", C.error)
+		return false
+	end
+	setStatus("Volume set to " .. tostring(value) .. "%", C.success)
+	return true
+end
+
+btnShuffle.TextColor3 = shuffleEnabled and currentAccent or C.textMuted
+btnRepeat.Text = "REP: " .. string.upper(repeatMode)
+btnRepeat.TextColor3 = repeatMode ~= "off" and currentAccent or C.textMuted
+
 for _, control in ipairs({
 	playHeroButton, stopButton, skipButton, miniPlayBtn, miniSkipBtn, progTrack,
 	loadButton, inputBox, btnClearQueue,
@@ -2626,10 +2917,35 @@ for _, control in ipairs({
 	THEME.registerBackendControl(control)
 end
 
-function playNextInQueue()
+function playNextInQueue(forceAdvance)
 	if not THEME.requireBackend() then return end
+	if repeatMode == "one" and currentSongData and not forceAdvance then
+		launchSong(currentSongData)
+		return
+	end
+	if repeatMode == "all" and currentSongData and #songQueue == 0 then
+		launchSong(currentSongData)
+		return
+	end
+	local repeatedSongIndex
+	if repeatMode == "all" and currentSongData then
+		table.insert(songQueue, currentSongData)
+		repeatedSongIndex = #songQueue
+	end
 	if #songQueue > 0 then
-		local nextSong = table.remove(songQueue, 1)
+		local nextIndex = 1
+		if shuffleEnabled and #songQueue > 1 then
+			local choices = #songQueue - (repeatedSongIndex and 1 or 0)
+			if choices > 0 then
+				nextIndex = math.random(choices)
+				if repeatedSongIndex and nextIndex >= repeatedSongIndex then
+					nextIndex = nextIndex + 1
+				end
+			else
+				nextIndex = math.random(#songQueue)
+			end
+		end
+		local nextSong = table.remove(songQueue, nextIndex)
 		updateQueueUI()
 		launchSong(nextSong)
 	else
@@ -2657,6 +2973,9 @@ function startPlaybackMonitor()
 			if not alive or gen ~= playbackGeneration then break end
 			local st = decoded and type(sd) == "table" and sd.status or nil
 			if st then
+				if type(sd.levels) == "table" then
+					visualizerLevels = sd.levels
+				end
 				local serverPosition = tonumber(sd.position)
 				if serverPosition and not isScrubbing and gen == playbackGeneration then playbackElapsed = serverPosition end
 				local serverDuration = tonumber(sd.duration)
@@ -2679,7 +2998,7 @@ function startPlaybackMonitor()
 				if gen == playbackGeneration then
 					isPlaying = false
 					isPaused  = false
-					if #songQueue > 0 then
+					if #songQueue > 0 or repeatMode ~= "off" then
 						task.wait(0.5)
 						if alive and gen == playbackGeneration then
 							playbackMonitor = nil
@@ -2702,7 +3021,7 @@ function startPlaybackMonitor()
 				end
 				break
 			end
-			task.wait(1)
+			task.wait(0.25)
 		end
 		if gen == playbackGeneration then
 			playbackMonitor = nil
@@ -2786,6 +3105,7 @@ function playSong()
 	end
 
 	local playUrl = CONFIG.pythonServer .. ENDPOINTS.play .. "?path=" .. HttpService:UrlEncode(currentSongData.path)
+	playUrl = playUrl .. "&volume=" .. tostring(THEME.options.volume)
 	local duration = tonumber(currentSongData.duration)
 	if duration and duration > 0 then
 		playUrl = playUrl .. "&duration=" .. HttpService:UrlEncode(tostring(duration))
@@ -2811,6 +3131,7 @@ function playSong()
 		setStatus("Playing: " .. (currentSongData.title or ""), C.success)
 		playbackGeneration = playbackGeneration + 1
 		startPlaybackMonitor()
+		recordPlayedSong(currentSongData)
 	end
 end
 
@@ -2969,7 +3290,7 @@ function skipSong()
 	task.wait(0.2)
 	if #songQueue > 0 then
 		setStatus("Skipping to next...", C.success)
-		playNextInQueue()
+		playNextInQueue(true)
 		pcall(function() safeSendChat("⏭ Skipped to next song.") end)
 	else
 		stopSong()
@@ -2977,43 +3298,165 @@ function skipSong()
 	end
 end
 
-function searchAndPlaySong(query)
-	if not THEME.requireBackend() then return end
-	setStatus("Searching: " .. query, C.warn)
-	loadButton.Text = "Searching..."
+local function makeJobUrl(params)
+	local keys = {}
+	for key in pairs(params) do table.insert(keys, key) end
+	table.sort(keys)
+	local query = {}
+	for _, key in ipairs(keys) do
+		table.insert(query, HttpService:UrlEncode(key) .. "=" .. HttpService:UrlEncode(tostring(params[key])))
+	end
+	return CONFIG.pythonServer .. ENDPOINTS.jobsStart .. "?" .. table.concat(query, "&")
+end
 
-	local ok, result = pcall(function()
-		return game:HttpGet(CONFIG.pythonServer .. ENDPOINTS.search .. "?query=" .. HttpService:UrlEncode(query))
+local function fetchJobJson(url)
+	local ok, response = pcall(function() return game:HttpGet(url) end)
+	if not ok or not response then return nil, tostring(response or "Python server not responding") end
+	local decoded, data = pcall(function() return HttpService:JSONDecode(response) end)
+	if not decoded or type(data) ~= "table" then return nil, "Backend returned invalid JSON" end
+	return data
+end
+
+local startBackgroundJob
+startBackgroundJob = function(params, label, onComplete)
+	if activeLoad then
+		setStatus("Another request is already in progress", C.warn)
+		return false
+	end
+	if not THEME.requireBackend() then return false end
+
+	local state = {jobId = nil, cancelRequested = false}
+	activeLoad = state
+	local function retry()
+		startBackgroundJob(params, label, onComplete)
+	end
+	retryAction = nil
+	loadButton.Text = "Cancel"
+	inputBox.Interactable = false
+	setStatus(label, C.warn)
+
+	local function finish(errorMessage, result, cancelled)
+		if activeLoad ~= state then return end
+		activeLoad = nil
+		inputBox.Interactable = pythonRunning
+		retryAction = retry
+		loadButton.Text = "Retry"
+		if cancelled then
+			setStatus("Request cancelled", C.warn)
+		elseif errorMessage then
+			setStatus(errorMessage, C.error)
+		else
+			retryAction = nil
+			loadButton.Text = "Load"
+			onComplete(result)
+		end
+	end
+
+	task.spawn(function()
+		local response, startError = fetchJobJson(makeJobUrl(params))
+		if not response or not response.job_id then
+			finish((response and response.error) or startError or "Could not start request")
+			return
+		end
+		state.jobId = response.job_id
+		if state.cancelRequested or not alive then
+			pcall(function()
+				game:HttpGet(CONFIG.pythonServer .. ENDPOINTS.jobs .. state.jobId .. "/cancel")
+			end)
+		end
+		if not alive then
+			if activeLoad == state then activeLoad = nil end
+			return
+		end
+
+		while alive and activeLoad == state do
+			local job, pollError = fetchJobJson(CONFIG.pythonServer .. ENDPOINTS.jobs .. state.jobId)
+			if job then
+				if job.status == "completed" then
+					finish(nil, job.result)
+					return
+				elseif job.status == "cancelled" then
+					finish(nil, nil, true)
+					return
+				elseif job.status == "error" then
+					finish(job.error or "Request failed")
+					return
+				elseif job.error then
+					finish(job.error)
+					return
+				else
+					if state.cancelRequested then
+						setStatus("Cancelling request...", C.warn)
+					else
+						local progress = tonumber(job.progress)
+						local suffix = progress and string.format(" · %d%%", math.floor(progress + 0.5)) or ""
+						setStatus((job.stage or label) .. suffix, C.warn)
+					end
+				end
+			elseif pollError then
+				setStatus("Waiting for Python server...", C.warn)
+			end
+			task.wait(0.5)
+		end
 	end)
-	loadButton.Text = "Load"
+	return true
+end
 
-	if not ok or not result then
-		setStatus("Search failed - check Python server", C.error)
-		return
+local function cancelActiveLoad()
+	if not activeLoad or activeLoad.cancelRequested then return end
+	activeLoad.cancelRequested = true
+	setStatus("Cancelling request...", C.warn)
+	if activeLoad.jobId then
+		local jobId = activeLoad.jobId
+		task.spawn(function()
+			pcall(function()
+				game:HttpGet(CONFIG.pythonServer .. ENDPOINTS.jobs .. jobId .. "/cancel")
+			end)
+		end)
 	end
+end
 
-	local sd
-	local dok = pcall(function() sd = HttpService:JSONDecode(result) end)
-	if not dok or not sd or sd.error then
-		setStatus("Song not found", C.error)
-		pcall(function() safeSendChat("Song not found!") end)
-		return
-	end
-
+local function acceptLoadedSong(song)
 	if isPlaying or isPaused then
-		addToQueue(sd)
-		setStatus("Added '" .. (sd.title or "Song") .. "' to queue (#" .. #songQueue .. ")", C.success)
-		pcall(function() safeSendChat("Added " .. (sd.title or "Song") .. " to the queue.") end)
+		addToQueue(song)
+		setStatus((song.title or "Song") .. " added to queue (#" .. #songQueue .. ")", C.success)
+		pcall(function() safeSendChat("Added " .. (song.title or "Song") .. " to the queue.") end)
 	else
-		setNowPlaying(sd)
-		setStatus("Found: " .. (sd.title or "Song") .. " — playing...", C.success)
-		pcall(function() safeSendChat("Found the song! Playing Now...") end)
-		task.wait(0.3)
+		setNowPlaying(song)
+		setStatus("Playing: " .. (song.title or "Song"), C.success)
 		playSong()
 	end
 end
 
-function callPythonBackend(rawInput)
+selectSearchResult = function(result)
+	startBackgroundJob({
+		type = "download",
+		video_id = result.track_id,
+	}, "Preparing selected result...", acceptLoadedSong)
+end
+
+function searchAndPlaySong(query, autoSelectFirst)
+	if not THEME.requireBackend() then return end
+	setStatus("Searching: " .. query, C.warn)
+	startBackgroundJob({
+		type = "search",
+		query = query,
+	}, "Searching YouTube...", function(data)
+		local results = type(data) == "table" and data.results or nil
+		if type(results) ~= "table" or #results == 0 then
+			setStatus("No results found", C.error)
+			return
+		end
+		if autoSelectFirst then
+			selectSearchResult(results[1])
+		else
+			showSearchResults(results, selectSearchResult)
+			setStatus("Choose a search result", C.success)
+		end
+	end)
+end
+
+function callPythonBackend(rawInput, autoSelectFirst)
 	local text = tostring(rawInput or ""):match("^%s*(.-)%s*$") or ""
 	if text == "" then
 		setStatus("Please enter a link or song name", C.warn)
@@ -3022,7 +3465,7 @@ function callPythonBackend(rawInput)
 	local isUrl = text:find("^https?://") or text:find("spotify%.com") or text:find("youtube%.com") or text:find("youtu%.be") or text:find("music%.apple%.com")
 
 	if not isUrl then
-		searchAndPlaySong(text)
+		searchAndPlaySong(text, autoSelectFirst)
 		return true
 	end
 	if not THEME.requireBackend() then return false end
@@ -3040,49 +3483,37 @@ function callPythonBackend(rawInput)
 		switchServiceMode(detectedMode)
 	end
 
-	setStatus("Fetching audio from " .. detectedMode:upper() .. "...", C.warn)
-	loadButton.Text = "Fetching..."
+	startBackgroundJob({
+		type = "fetch",
+		source = detectedMode,
+		link = text,
+	}, "Fetching audio from " .. detectedMode:upper() .. "...", acceptLoadedSong)
+	return true
+end
 
-	local ep = ENDPOINTS.spotifyFetch .. "?link=" .. HttpService:UrlEncode(text)
-	if detectedMode == "youtube" then
-		ep = ENDPOINTS.youtubeFetch .. "?link=" .. HttpService:UrlEncode(text)
-	elseif detectedMode == "apple" then
-		ep = ENDPOINTS.appleFetch .. "?link=" .. HttpService:UrlEncode(text)
-	end
-
-	local ok, result = pcall(function() return game:HttpGet(CONFIG.pythonServer .. ep) end)
-	loadButton.Text = "Load"
-
-	if ok and result then
-		local sd
-		local dok = pcall(function() sd = HttpService:JSONDecode(result) end)
-		if dok and sd and not sd.error then
-			if isPlaying or isPaused then
-				addToQueue(sd)
-				setStatus((sd.title or "Song") .. " added to queue (#" .. #songQueue .. ")", C.success)
-				pcall(function() safeSendChat("Added " .. (sd.title or "Song") .. " to the queue.") end)
-			else
-				setNowPlaying(sd)
-				setStatus("Playing: " .. (sd.title or "Song"), C.success)
-				pcall(function() safeSendChat("Playing: " .. (sd.title or "Song")) end)
-				task.wait(0.2)
-				playSong()
-			end
-			return true
-		else
-			local errMsg = (dok and sd and sd.error) or "Failed to load song from server"
-			setStatus(tostring(errMsg), C.error)
-			return false
-		end
+local function handleLoadAction()
+	if activeLoad then
+		cancelActiveLoad()
+	elseif retryAction then
+		local retry = retryAction
+		retryAction = nil
+		retry()
 	else
-		setStatus("Python server not responding", C.error)
-		return false
+		callPythonBackend(inputBox.Text)
 	end
 end
 
-loadButton.MouseButton1Click:Connect(function() callPythonBackend(inputBox.Text) end)
+loadButton.MouseButton1Click:Connect(handleLoadAction)
 inputBox.FocusLost:Connect(function(enter)
-	if enter then callPythonBackend(inputBox.Text) end
+	if enter and not activeLoad then
+		if retryAction then
+			local retry = retryAction
+			retryAction = nil
+			retry()
+		else
+			callPythonBackend(inputBox.Text)
+		end
+	end
 end)
 
 local function togglePlayPause()
@@ -3113,9 +3544,9 @@ local function handleChatCommand(speaker, message, speakerPlayer)
 		if query ~= "" then
 			pcall(function() safeSendChat("Finding " .. query .. "...") end)
 			if query:find("^https?://") then
-				callPythonBackend(query)
+				callPythonBackend(query, true)
 			else
-				searchAndPlaySong(query)
+				searchAndPlaySong(query, true)
 			end
 		else
 			setStatus("Usage: !play [song name / link]", C.error)
@@ -3189,516 +3620,6 @@ else
 	track(Players.PlayerAdded, hookPlayerChat)
 end
 
-
--- Anti Voice Chat Ban
-local VCBypass = {
-	Enabled = false,
-	statusText = "Idle",
-}
-
-local vcBypassThread
-local getConnections = typeof(getconnections) == "function" and getconnections or nil
-local getHiddenGui = typeof(gethui) == "function" and gethui or nil
-local clonerefFn = typeof(cloneref) == "function" and cloneref or function(x) return x end
-
-local voiceChatService, voiceChatInternal
-pcall(function()
-	voiceChatService = clonerefFn(game:GetService("VoiceChatService"))
-	voiceChatInternal = clonerefFn(game:GetService("VoiceChatInternal"))
-end)
-
-local mutedIcon = "rbxasset://textures/ui/VoiceChat/MicLight/Muted.png"
-local unmutedIcon = "rbxasset://textures/ui/VoiceChat/MicLight/Talking0.png"
-local micOffsetX, micOffsetY, micSize = 14, 13, 35
-local disableStart = 7
-
-local vcState = {
-	muted = false,
-	busy = false,
-	executed = false,
-}
-
-local vcController, vcMicIcon, vcMicButton
-local vcClickConnection, vcStateConnection
-local vcMicToggle, vcRedVoiceDot
-local vcHidden, vcDisabledConnections = {}, {}
-local vcOriginalRedDot, vcOriginalPaused
-local coreGuiRef = game:GetService("CoreGui")
-
-local function vcNotify(title, msg, color)
-	setStatus(string.format("%s · %s", title, msg), color or C.warn)
-end
-
-local function vcGetGuiHost()
-	if getHiddenGui then
-		local ok, hiddenGui = pcall(getHiddenGui)
-		if ok and typeof(hiddenGui) == "Instance" then
-			return hiddenGui
-		end
-	end
-	if typeof(coreGuiRef) == "Instance" then
-		return coreGuiRef
-	end
-	local ok, playerGui = pcall(function()
-		return player:WaitForChild("PlayerGui", 5)
-	end)
-	return ok and typeof(playerGui) == "Instance" and playerGui or nil
-end
-
-local function vcPublishMute(paused)
-	if not voiceChatInternal then return end
-	pcall(function()
-		voiceChatInternal:PublishPause(paused)
-	end)
-end
-
-local function vcIsPublishPaused()
-	if not voiceChatInternal then return false end
-	local ok, paused = pcall(function()
-		return voiceChatInternal:IsPublishPaused()
-	end)
-	return ok and paused == true
-end
-
-local function vcSyncIcon()
-	if vcMicIcon then
-		vcMicIcon.Image = (vcState.muted and mutedIcon or unmutedIcon)
-	end
-	if vcRedVoiceDot and vcRedVoiceDot.Parent then
-		if vcOriginalRedDot == nil then
-			vcOriginalRedDot = vcRedVoiceDot.Visible
-		end
-		vcRedVoiceDot.Visible = not vcState.muted
-	end
-end
-
-local function vcSetMuted(paused)
-	vcState.muted = paused and true or false
-	vcPublishMute(vcState.muted)
-	vcSyncIcon()
-end
-
-local function vcCallVoice(methodName)
-	if not voiceChatService then return end
-	local ok, method = pcall(function()
-		return voiceChatService[methodName]
-	end)
-	if not ok or typeof(method) ~= "function" then return end
-	pcall(function()
-		method(voiceChatService)
-	end)
-end
-
-local function vcScanMic()
-	vcMicToggle, vcRedVoiceDot, vcMicIcon = nil, nil, nil
-	local ok, objects = pcall(function()
-		return coreGuiRef:QueryDescendants("GuiObject")
-	end)
-	if not ok or type(objects) ~= "table" then return end
-	for _, object in ipairs(objects) do
-		if object.Name == "toggle_mic_mute" then
-			vcMicToggle = object
-		elseif object.Name == "RedVoiceDot" then
-			vcRedVoiceDot = object
-		end
-	end
-	if vcMicToggle then
-		local iconFrame = vcMicToggle:FindFirstChild("IntegrationIconFrame", true)
-		if iconFrame then
-			vcMicIcon = iconFrame:FindFirstChild("IntegrationIcon", true)
-		end
-	end
-end
-
-local function vcStep(seconds)
-	task.wait(seconds)
-	return VCBypass.Enabled
-end
-
-local function vcMicImage()
-	local icon = vcMicIcon and vcMicIcon:FindFirstChild("1")
-	return icon and icon.Image or nil
-end
-
-local function vcWaitUnmuted()
-	vcScanMic()
-	if not vcMicToggle then
-		vcCallVoice("joinVoice")
-		if not vcStep(1.5) then return end
-		vcScanMic()
-	end
-	vcNotify("VC Bypass", "Unmute the game mic to continue", C.warn)
-	VCBypass.statusText = "Waiting for unmute"
-	if THEME.refreshVCBypassUI then THEME.refreshVCBypassUI() end
-	local deadline = tick() + 60
-	while VCBypass.Enabled and tick() < deadline do
-		local image = vcMicImage()
-		if image and image ~= "" and image ~= mutedIcon then
-			return true
-		end
-		task.wait(0.5)
-	end
-end
-
-local function vcTransparencyOf(object)
-	if object:IsA("ImageLabel") or object:IsA("ImageButton") then
-		return "ImageTransparency"
-	end
-	return (object:IsA("TextLabel") or object:IsA("TextButton")) and "TextTransparency" or nil
-end
-
-local function vcHideMicButton()
-	if not vcMicToggle then return end
-	local ok, objects = pcall(function()
-		return vcMicToggle:QueryDescendants("GuiObject")
-	end)
-	if not ok or type(objects) ~= "table" then return end
-	for _, object in ipairs(objects) do
-		local property = vcTransparencyOf(object)
-		if property then
-			vcHidden[object] = {property = property, value = object[property]}
-			object[property] = 1
-		end
-	end
-end
-
-local function vcDisableStateConnections()
-	if not getConnections or not voiceChatInternal then return end
-	local connections = getConnections(voiceChatInternal.StateChanged)
-	for index = disableStart, #connections do
-		local connection = connections[index]
-		if connection then
-			pcall(function()
-				connection:Disable()
-			end)
-			table.insert(vcDisabledConnections, connection)
-		end
-	end
-end
-
-local function vcCreateController()
-	local host = vcGetGuiHost()
-	if not host then return end
-
-	local existing = host:FindFirstChild("CustomVoiceController")
-	if existing then
-		existing:Destroy()
-	end
-
-	vcController = Instance.new("ScreenGui")
-	vcController.Name = "CustomVoiceController"
-	vcController.ResetOnSpawn = false
-	vcController.IgnoreGuiInset = true
-	vcController.DisplayOrder = 999999
-	vcController.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-	vcController.Parent = host
-
-	vcMicButton = Instance.new("TextButton")
-	vcMicButton.Name = "MicHitArea"
-	vcMicButton.BackgroundTransparency = 1
-	vcMicButton.Position = UDim2.new(0, 150 + micOffsetX, 0, 4 + micOffsetY)
-	vcMicButton.Size = UDim2.new(0, micSize, 0, micSize)
-	vcMicButton.Text = ""
-	vcMicButton.Active = true
-	vcMicButton.ZIndex = 10000
-	vcMicButton.Parent = vcController
-
-	vcMicIcon = Instance.new("ImageLabel")
-	vcMicIcon.Name = "MicIcon"
-	vcMicIcon.BackgroundTransparency = 1
-	vcMicIcon.Image = mutedIcon
-	vcMicIcon.ScaleType = Enum.ScaleType.Fit
-	vcMicIcon.Size = UDim2.new(1, 0, 1, 0)
-	vcMicIcon.ZIndex = 10001
-	vcMicIcon.Parent = vcMicButton
-
-	vcClickConnection = vcMicButton.MouseButton1Click:Connect(function()
-		vcSetMuted(not vcState.muted)
-	end)
-
-	if voiceChatInternal then
-		vcStateConnection = track(voiceChatInternal.StateChanged, function()
-			vcState.muted = vcIsPublishPaused()
-			vcSyncIcon()
-		end)
-	end
-
-	if not vcMicToggle then
-		local own = vcMicIcon
-		vcScanMic()
-		vcMicIcon = own
-	end
-
-	local iconPosition
-	if vcMicToggle and vcMicToggle.AbsolutePosition.X > 50 then
-		iconPosition = vcMicToggle.AbsolutePosition
-	end
-	if iconPosition and iconPosition.X > 0 and iconPosition.Y >= 0 then
-		vcMicButton.Position = UDim2.new(0, iconPosition.X + micOffsetX, 0, iconPosition.Y + micOffsetY)
-		vcMicButton.Size = UDim2.new(0, micSize, 0, micSize)
-	end
-
-	vcSetMuted(true)
-	return true
-end
-
-local function vcRestore()
-	if typeof(vcBypassThread) == "thread" and vcBypassThread ~= coroutine.running() and coroutine.status(vcBypassThread) ~= "dead" then
-		pcall(task.cancel, vcBypassThread)
-	end
-	vcBypassThread = nil
-	vcState.busy, vcState.executed = false, false
-	vcState.muted = false
-
-	if vcClickConnection then
-		pcall(function() vcClickConnection:Disconnect() end)
-		vcClickConnection = nil
-	end
-	if vcStateConnection then
-		pcall(function() vcStateConnection:Disconnect() end)
-		vcStateConnection = nil
-	end
-
-	for object, entry in pairs(vcHidden) do
-		pcall(function() object[entry.property] = entry.value end)
-	end
-	table.clear(vcHidden)
-
-	if vcRedVoiceDot and vcOriginalRedDot ~= nil then
-		pcall(function() vcRedVoiceDot.Visible = vcOriginalRedDot end)
-	end
-	vcOriginalRedDot = nil
-
-	if vcController then
-		pcall(function() vcController:Destroy() end)
-		vcController = nil
-	end
-
-	for index = 1, #vcDisabledConnections do
-		pcall(function()
-			vcDisabledConnections[index]:Enable()
-		end)
-	end
-	table.clear(vcDisabledConnections)
-
-	if vcOriginalPaused ~= nil then
-		vcPublishMute(vcOriginalPaused)
-		vcOriginalPaused = nil
-	end
-
-	vcMicIcon, vcMicButton, vcMicToggle, vcRedVoiceDot = nil, nil, nil, nil
-	VCBypass.statusText = "Idle"
-	if THEME.refreshVCBypassUI then THEME.refreshVCBypassUI() end
-end
-
-local function vcBypass()
-	if vcState.busy or vcState.executed then
-		vcNotify("VC Bypass", vcState.executed and "Already active" or "Already running", C.warn)
-		return
-	end
-
-	if not voiceChatService or not voiceChatInternal or not getConnections then
-		vcNotify("VC Bypass", "Voice services or getconnections unavailable", C.error)
-		VCBypass.Enabled = false
-		if THEME.refreshVCBypassUI then THEME.refreshVCBypassUI() end
-		return
-	end
-
-	vcOriginalPaused = vcIsPublishPaused()
-	vcState.busy = true
-	vcBypassThread = coroutine.running()
-	VCBypass.statusText = "Running"
-	if THEME.refreshVCBypassUI then THEME.refreshVCBypassUI() end
-
-	local ok, result = pcall(function()
-		if not vcWaitUnmuted() then return end
-		if not vcStep(1) then return end
-
-		vcCallVoice("leaveVoice")
-		if not vcStep(2) then return end
-
-		vcDisableStateConnections()
-		if not vcStep(2) then return end
-
-		vcCallVoice("joinVoice")
-		if not vcStep(1) then return end
-
-		vcScanMic()
-		vcHideMicButton()
-		return vcCreateController()
-	end)
-
-	vcBypassThread = nil
-	vcState.busy = false
-
-	if not VCBypass.Enabled then
-		vcRestore()
-		return
-	end
-
-	if ok and result then
-		vcState.executed = true
-		VCBypass.statusText = "Active"
-		vcNotify("VC Bypass", "Active — use the mic button to mute/unmute", C.success)
-	else
-		vcRestore()
-		vcNotify("VC Bypass", "Failed" .. (ok and "" or (": " .. tostring(result))), C.error)
-		VCBypass.Enabled = false
-	end
-	if THEME.refreshVCBypassUI then THEME.refreshVCBypassUI() end
-end
-
-function VCBypass.Toggle(force)
-	if force ~= nil then
-		VCBypass.Enabled = force and true or false
-	else
-		VCBypass.Enabled = not VCBypass.Enabled
-	end
-
-	if VCBypass.Enabled then
-		task.spawn(vcBypass)
-	else
-		vcRestore()
-		vcNotify("VC Bypass", "Disabled", C.warn)
-	end
-	if THEME.refreshVCBypassUI then THEME.refreshVCBypassUI() end
-end
-
-local vcPanel = make("Frame", {
-	Name = "VCBypassPanel",
-	Size = UDim2.new(0, 210, 0, 118),
-	Position = UDim2.new(1, -226, 0, 16),
-	BackgroundColor3 = C.surface,
-	BorderSizePixel = 0,
-	Visible = false,
-	ZIndex = 50,
-}, screenGui)
-corner(RADIUS.card, vcPanel)
-stroke(C.borderSub, 1, 0.25, vcPanel)
-glassDecor(vcPanel, 14, {
-	{x = 30, y = 20, d = 80, color = C.cyan, a = 0.96},
-	{x = 170, y = 70, d = 70, color = C.spotify, a = 0.97},
-})
-
-local vcPanelHeader = make("Frame", {
-	Size = UDim2.new(1, 0, 0, 32),
-	BackgroundTransparency = 1,
-	ZIndex = 51,
-}, vcPanel)
-make("TextLabel", {
-	Size = UDim2.new(1, -36, 1, 0),
-	Position = UDim2.new(0, 12, 0, 0),
-	BackgroundTransparency = 1,
-	Text = "VC Bypass",
-	TextColor3 = C.textPrimary,
-	Font = Enum.Font.GothamBold,
-	TextSize = 13,
-	TextXAlignment = Enum.TextXAlignment.Left,
-	ZIndex = 52,
-}, vcPanelHeader)
-local vcPanelClose = make("TextButton", {
-	Size = UDim2.new(0, 24, 0, 24),
-	Position = UDim2.new(1, -30, 0.5, -12),
-	BackgroundColor3 = C.surfaceHigh,
-	Text = "✕",
-	TextColor3 = C.textMuted,
-	Font = Enum.Font.GothamBold,
-	TextSize = 11,
-	BorderSizePixel = 0,
-	AutoButtonColor = false,
-	ZIndex = 52,
-}, vcPanelHeader)
-corner(RADIUS.btn, vcPanelClose)
-pressable(vcPanelClose)
-vcPanelClose.MouseButton1Click:Connect(function()
-	vcPanel.Visible = false
-end)
-
-local vcStatusDot = make("Frame", {
-	Size = UDim2.new(0, 8, 0, 8),
-	Position = UDim2.new(0, 14, 0, 44),
-	BackgroundColor3 = C.textMuted,
-	BorderSizePixel = 0,
-	ZIndex = 52,
-}, vcPanel)
-corner(RADIUS.pill, vcStatusDot)
-
-local vcStatusLabel = make("TextLabel", {
-	Size = UDim2.new(1, -40, 0, 16),
-	Position = UDim2.new(0, 28, 0, 40),
-	BackgroundTransparency = 1,
-	Text = "Status: Idle",
-	TextColor3 = C.textSec,
-	Font = Enum.Font.Gotham,
-	TextSize = 11,
-	TextXAlignment = Enum.TextXAlignment.Left,
-	ZIndex = 52,
-}, vcPanel)
-
-local vcHintLabel = make("TextLabel", {
-	Size = UDim2.new(1, -24, 0, 14),
-	Position = UDim2.new(0, 12, 0, 58),
-	BackgroundTransparency = 1,
-	Text = "Needs getconnections · unmute when prompted",
-	TextColor3 = C.textMuted,
-	Font = Enum.Font.Gotham,
-	TextSize = 9,
-	TextXAlignment = Enum.TextXAlignment.Left,
-	ZIndex = 52,
-}, vcPanel)
-
-local vcToggleBtn = make("TextButton", {
-	Size = UDim2.new(1, -24, 0, 30),
-	Position = UDim2.new(0, 12, 1, -40),
-	BackgroundColor3 = C.surfaceHigh,
-	Text = "Enable Bypass",
-	TextColor3 = C.textPrimary,
-	Font = Enum.Font.GothamBold,
-	TextSize = 12,
-	BorderSizePixel = 0,
-	AutoButtonColor = false,
-	ZIndex = 52,
-}, vcPanel)
-corner(RADIUS.btn, vcToggleBtn)
-stroke(C.borderSub, 1, 0.3, vcToggleBtn)
-pressable(vcToggleBtn)
-
-THEME.refreshVCBypassUI = function()
-	local active = VCBypass.Enabled and vcState.executed
-	local running = VCBypass.Enabled and vcState.busy
-	local color = C.textMuted
-	if active then
-		color = C.success
-	elseif running then
-		color = C.warn
-	elseif VCBypass.Enabled then
-		color = C.cyan
-	end
-	vcStatusDot.BackgroundColor3 = color
-	vcStatusLabel.Text = "Status: " .. (VCBypass.statusText or "Idle")
-	if VCBypass.Enabled then
-		vcToggleBtn.Text = active and "Disable Bypass" or "Cancel"
-		vcToggleBtn.BackgroundColor3 = Color3.fromRGB(190, 50, 50)
-		vcToggleBtn.TextColor3 = C.white
-	else
-		vcToggleBtn.Text = "Enable Bypass"
-		vcToggleBtn.BackgroundColor3 = C.surfaceHigh
-		vcToggleBtn.TextColor3 = C.textPrimary
-	end
-end
-
-vcToggleBtn.MouseButton1Click:Connect(function()
-	VCBypass.Toggle()
-end)
-
-vcBypassButton.MouseButton1Click:Connect(function()
-	vcPanel.Visible = not vcPanel.Visible
-	if vcPanel.Visible then
-		THEME.refreshVCBypassUI()
-	end
-end)
-
-THEME.refreshVCBypassUI()
 
 applyAccent(C.spotify)
 THEME.applyPanelTransparency()

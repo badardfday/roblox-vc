@@ -11,11 +11,13 @@ from urllib.parse import urlparse, parse_qs
 import shutil
 import logging
 import hashlib
+import struct
+import uuid
 from pathlib import Path
 try:
 	from dotenv import load_dotenv
 	load_dotenv()
-except Exception:
+except (OSError, TypeError, ValueError):
 	env_path = Path(__file__).parent / ".env"
 	if env_path.exists():
 		with open(env_path, "r", encoding="utf-8") as f:
@@ -47,6 +49,13 @@ playback_start_time = None   # timestamp when playback started (adjusted for see
 paused_offset = 0.0          # seconds into track where we paused
 current_path = None          # currently playing file path
 current_duration = None      # known track duration in seconds
+current_volume = 100
+audio_envelopes = {}
+audio_envelope_pending = set()
+audio_envelope_lock = threading.Lock()
+AUDIO_ENVELOPE_STEP = 0.05
+jobs = {}
+jobs_lock = threading.Lock()
 
 app = Flask(__name__)
 
@@ -95,6 +104,79 @@ def duration_seconds(value, milliseconds=False):
 	return duration / 1000 if milliseconds else duration
 
 
+class JobCancelled(Exception):
+	pass
+
+
+def update_job(job, **values):
+	with jobs_lock:
+		if job["cancel_event"].is_set():
+			raise JobCancelled()
+		job.update(values)
+
+
+def create_job(operation, arguments):
+	job_id = uuid.uuid4().hex
+	job = {
+		"id": job_id,
+		"created_at": time.time(),
+		"status": "queued",
+		"stage": "Waiting to start",
+		"progress": None,
+		"result": None,
+		"error": None,
+		"cancel_event": threading.Event(),
+	}
+	with jobs_lock:
+		expired_jobs = [
+			old_id for old_id, old_job in jobs.items()
+			if old_job["status"] in ("completed", "error", "cancelled")
+			and time.time() - old_job["created_at"] > 3600
+		]
+		for old_id in expired_jobs:
+			del jobs[old_id]
+		if any(old_job["status"] in ("queued", "running") for old_job in jobs.values()):
+			raise RuntimeError("A request is already in progress")
+		jobs[job_id] = job
+	threading.Thread(
+		target=run_job,
+		args=(job, operation, arguments),
+		daemon=True,
+	).start()
+	return job_id
+
+
+def run_job(job, operation, arguments):
+	try:
+		update_job(job, status="running", stage="Starting")
+		result = run_job_operation(job, operation, arguments)
+		if job["cancel_event"].is_set():
+			raise JobCancelled()
+		update_job(job, status="completed", stage="Complete", progress=100, result=result)
+	except JobCancelled:
+		with jobs_lock:
+			job.update(status="cancelled", stage="Cancelled")
+	except Exception as error:
+		with jobs_lock:
+			if job["cancel_event"].is_set():
+				job.update(status="cancelled", stage="Cancelled")
+			else:
+				logging.exception("Background job %s failed", job["id"])
+				job.update(status="error", stage="Failed", error=str(error))
+
+
+def job_snapshot(job):
+	with jobs_lock:
+		return {
+			"job_id": job["id"],
+			"status": job["status"],
+			"stage": job["stage"],
+			"progress": job["progress"],
+			"result": job["result"],
+			"error": job["error"],
+		}
+
+
 def get_audio_duration(path):
 	"""Read the cached audio file's duration when ffprobe is available."""
 	if not path:
@@ -117,6 +199,109 @@ def get_audio_duration(path):
 		logging.warning("Could not read audio duration for %s: %s", path, error)
 		return None
 	return duration_seconds(result.stdout.strip())
+
+
+def audio_levels_from_pcm(pcm):
+	sample_bytes = len(pcm) - len(pcm) % 4
+	if sample_bytes == 0:
+		return []
+
+	sample_squares = 0.0
+	sample_count = 0
+	window_levels = []
+	for (sample,) in struct.iter_unpack("<f", pcm[:sample_bytes]):
+		if not math.isfinite(sample):
+			sample = 0.0
+		sample_squares += sample * sample
+		sample_count += 1
+		if sample_count == 10:
+			window_levels.append(math.sqrt(sample_squares / sample_count))
+			sample_squares = 0.0
+			sample_count = 0
+	if sample_count:
+		window_levels.append(math.sqrt(sample_squares / sample_count))
+
+	if not window_levels:
+		return []
+	peak = sorted(window_levels)[int((len(window_levels) - 1) * 0.95)]
+	if peak <= 1e-6:
+		return [0.0] * len(window_levels)
+	return [round(min(1.0, level / peak), 3) for level in window_levels]
+
+
+def analyze_audio_envelope(path):
+	ffmpeg = shutil.which("ffmpeg")
+	if not ffmpeg:
+		logging.warning("ffmpeg is not available; audio-reactive visualizer is disabled")
+		return None
+
+	try:
+		process = subprocess.Popen(
+			[
+				ffmpeg, "-v", "error", "-i", path, "-vn", "-ac", "1",
+				"-ar", "200", "-f", "f32le", "pipe:1",
+			],
+			stdout=subprocess.PIPE,
+			stderr=subprocess.PIPE,
+		)
+	except OSError as error:
+		logging.warning("Could not start ffmpeg audio analysis for %s: %s", path, error)
+		return None
+
+	deadline = time.monotonic() + 120
+	while True:
+		try:
+			pcm, error_output = process.communicate(timeout=0.25)
+			break
+		except subprocess.TimeoutExpired:
+			if time.monotonic() >= deadline:
+				process.kill()
+				process.communicate()
+				logging.warning("Audio analysis timed out for %s", path)
+				return None
+
+	if process.returncode != 0:
+		logging.warning(
+			"ffmpeg audio analysis failed for %s: %s",
+			path,
+			error_output.decode("utf-8", errors="replace").strip(),
+		)
+		return None
+
+	levels = audio_levels_from_pcm(pcm)
+	with audio_envelope_lock:
+		audio_envelopes[path] = levels
+		while len(audio_envelopes) > 20:
+			del audio_envelopes[next(iter(audio_envelopes))]
+	return levels
+
+
+def audio_levels_at(path, position, count=24):
+	with audio_envelope_lock:
+		envelope = audio_envelopes.get(path)
+		if envelope is None:
+			return []
+		start = max(0, int(position / AUDIO_ENVELOPE_STEP))
+		return [
+			envelope[index] if index < len(envelope) else 0.0
+			for index in range(start, start + count)
+		]
+
+
+def ensure_audio_envelope(path):
+	with audio_envelope_lock:
+		if path in audio_envelopes or path in audio_envelope_pending:
+			return
+		audio_envelope_pending.add(path)
+
+	def analyze():
+		try:
+			analyze_audio_envelope(path)
+		finally:
+			with audio_envelope_lock:
+				audio_envelope_pending.discard(path)
+
+	threading.Thread(target=analyze, daemon=True).start()
 
 
 def terminate_playback_process(process):
@@ -436,7 +621,7 @@ def get_ydl_opts(quiet=False):
 	}
 
 
-def download_audio(video_id, search_query=None, is_url=False):
+def download_audio(video_id, search_query=None, is_url=False, job=None):
 	"""Download audio from YouTube using yt-dlp. Returns path to mp3 or None"""
 	try:
 		output_path = WORKSPACE_FOLDER / f"{video_id}.mp3"
@@ -452,6 +637,19 @@ def download_audio(video_id, search_query=None, is_url=False):
 			"preferredquality": "192",
 		}]
 		download_opts["outtmpl"] = str(WORKSPACE_FOLDER / f"{video_id}")
+		if job:
+			def report_progress(progress):
+				if job["cancel_event"].is_set():
+					raise JobCancelled()
+				if progress.get("status") == "downloading":
+					total = progress.get("total_bytes") or progress.get("total_bytes_estimate")
+					downloaded = progress.get("downloaded_bytes", 0)
+					percent = min(99, max(0, downloaded * 100 / total)) if total else None
+					update_job(job, stage="Downloading audio", progress=round(percent, 1) if percent is not None else None)
+				elif progress.get("status") == "finished":
+					update_job(job, stage="Converting audio", progress=99)
+
+			download_opts["progress_hooks"] = [report_progress]
 		
 		with yt_dlp.YoutubeDL(download_opts) as ydl:
 			if is_url:
@@ -462,7 +660,11 @@ def download_audio(video_id, search_query=None, is_url=False):
 				ydl.extract_info(f"ytsearch:{search_query}", download=True)
 		
 		return str(output_path)
+	except JobCancelled:
+		raise
 	except Exception as e:
+		if job and job["cancel_event"].is_set():
+			raise JobCancelled()
 		print(f"Download error: {e}")
 		return None
 
@@ -494,10 +696,165 @@ def download_image(image_url):
 		print(f"Image download error: {e}")
 		return None
 
+
+def search_youtube_candidates(query, job):
+	update_job(job, stage="Searching YouTube", progress=None)
+	with yt_dlp.YoutubeDL(get_ydl_opts(quiet=True)) as ydl:
+		info = ydl.extract_info(f"ytsearch5:{query}", download=False)
+	entries = (info or {}).get("entries") or []
+	results = []
+	for video in entries:
+		if not video or not video.get("id"):
+			continue
+		results.append({
+			"track_id": video["id"],
+			"title": video.get("title") or "Unknown",
+			"artist": video.get("channel") or video.get("uploader") or "YouTube",
+			"duration": duration_seconds(video.get("duration")),
+			"image": video.get("thumbnail") or "",
+		})
+	if not results:
+		raise ValueError("No YouTube results found")
+	return {"results": results}
+
+
+def download_selected_video(video_id, job, video=None):
+	if not video_id or not all(character.isalnum() or character in "-_" for character in video_id):
+		raise ValueError("Invalid YouTube video ID")
+	video_url = f"https://www.youtube.com/watch?v={video_id}"
+	update_job(job, stage="Preparing selected result", progress=None)
+	if video is None:
+		with yt_dlp.YoutubeDL(get_ydl_opts(quiet=True)) as ydl:
+			video = ydl.extract_info(video_url, download=False)
+	if not video:
+		raise ValueError("Could not load the selected YouTube result")
+	path = download_audio(video_id, video_url, is_url=True, job=job)
+	if not path:
+		raise RuntimeError("Failed to download the selected result")
+	if job["cancel_event"].is_set():
+		raise JobCancelled()
+	ensure_audio_envelope(path)
+	image = video.get("thumbnail") or ""
+	update_job(job, stage="Caching album art", progress=99)
+	image_path = download_and_cache_album_art(image, video_id) if image else None
+	result = {
+		"title": video.get("title") or "Unknown",
+		"artist": video.get("channel") or video.get("uploader") or "YouTube",
+		"track_id": video_id,
+		"duration": get_audio_duration(path) or duration_seconds(video.get("duration")),
+		"path": path,
+		"image": image,
+	}
+	if image_path:
+		result["image_path"] = str(Path(image_path).relative_to(Path(__file__).parent)).replace("\\", "/")
+	return result
+
+
+def fetch_link_job(source, link, job):
+	if source == "youtube":
+		update_job(job, stage="Reading YouTube video", progress=None)
+		url = clean_youtube_url(link)
+		with yt_dlp.YoutubeDL(get_ydl_opts(quiet=True)) as ydl:
+			video = ydl.extract_info(url, download=False)
+		if not video or not video.get("id"):
+			raise ValueError("Could not fetch YouTube video information")
+		return download_selected_video(video["id"], job, video=video)
+
+	if source == "spotify":
+		if not SPOTIFY_CLIENT_ID or not SPOTIFY_CLIENT_SECRET:
+			raise ValueError("Spotify credentials are not configured")
+		update_job(job, stage="Loading Spotify metadata", progress=None)
+		song = fetch_song_data(link)
+	elif source == "apple":
+		update_job(job, stage="Loading Apple Music metadata", progress=None)
+		song = fetch_song_data_apple(link)
+	else:
+		raise ValueError("Unsupported music source")
+	if "error" in song:
+		raise ValueError(song["error"])
+	update_job(job, stage="Finding audio", progress=None)
+	path = download_audio(
+		song["track_id"],
+		f"{song.get('artist', '')} - {song.get('title', '')}",
+		is_url=False,
+		job=job,
+	)
+	if not path:
+		raise RuntimeError("Failed to download audio")
+	song["path"] = path
+	song["duration"] = get_audio_duration(path) or song.get("duration")
+	ensure_audio_envelope(path)
+	if song.get("image"):
+		update_job(job, stage="Caching album art", progress=99)
+		image_path = download_and_cache_album_art(song["image"], song.get("track_id"))
+		if image_path:
+			song["image_path"] = str(Path(image_path).relative_to(Path(__file__).parent)).replace("\\", "/")
+	return song
+
+
+def run_job_operation(job, operation, arguments):
+	if operation == "search":
+		return search_youtube_candidates(arguments["query"], job)
+	if operation == "download":
+		return download_selected_video(arguments["video_id"], job)
+	if operation == "fetch":
+		return fetch_link_job(arguments["source"], arguments["link"], job)
+	raise ValueError("Unsupported job type")
+
+
 @app.route("/health", methods=["GET"])
 def health():
 	"""Check if server is running"""
 	return jsonify({"status": "ok"}), 200
+
+
+@app.route("/jobs/start", methods=["GET"])
+def start_background_job():
+	operation = request.args.get("type", "")
+	if operation == "search":
+		query = (request.args.get("query") or "").strip()
+		if not query:
+			return jsonify({"error": "No search query provided"}), 400
+		if len(query) > 200:
+			return jsonify({"error": "Search query is too long"}), 400
+		arguments = {"query": query}
+	elif operation == "download":
+		arguments = {"video_id": request.args.get("video_id", "")}
+	elif operation == "fetch":
+		source = request.args.get("source", "")
+		link = (request.args.get("link") or "").strip()
+		if source not in ("spotify", "youtube", "apple") or not link:
+			return jsonify({"error": "A supported source and link are required"}), 400
+		arguments = {"source": source, "link": link}
+	else:
+		return jsonify({"error": "Unsupported job type"}), 400
+
+	try:
+		job_id = create_job(operation, arguments)
+	except RuntimeError as error:
+		return jsonify({"error": str(error)}), 409
+	return jsonify({"job_id": job_id, "status": "queued"}), 202
+
+
+@app.route("/jobs/<job_id>", methods=["GET"])
+def get_background_job(job_id):
+	with jobs_lock:
+		job = jobs.get(job_id)
+	if not job:
+		return jsonify({"error": "Job not found"}), 404
+	return jsonify(job_snapshot(job)), 200
+
+
+@app.route("/jobs/<job_id>/cancel", methods=["GET"])
+def cancel_background_job(job_id):
+	with jobs_lock:
+		job = jobs.get(job_id)
+		if not job:
+			return jsonify({"error": "Job not found"}), 404
+		if job["status"] in ("completed", "error", "cancelled"):
+			return jsonify({"status": job["status"]}), 200
+		job["cancel_event"].set()
+	return jsonify({"status": "cancelling"}), 202
 
 @app.route("/files/<path:path>", methods=["GET"])
 def serve_files(path):
@@ -654,16 +1011,21 @@ def youtube_fetch():
 @app.route("/play", methods=["GET"])
 def play():
 	"""Play song through microphone (supports starting from paused offset)"""
-	global current_process, is_paused, playback_start_time, paused_offset, current_path, current_duration
+	global current_process, is_paused, playback_start_time, paused_offset, current_path, current_duration, current_volume
 	
 	path = request.args.get("path")
 	duration = request.args.get("duration", type=float)
+	volume = request.args.get("volume", type=int)
 	
 	if not path or not os.path.exists(path):
 		return jsonify({"error": "File not found"}), 400
+	if volume is not None and not 0 <= volume <= 100:
+		return jsonify({"error": "Volume must be between 0 and 100"}), 400
 	
 	try:
 		with playback_lock:
+			if volume is not None:
+				current_volume = volume
 			if current_path != path:
 				paused_offset = 0.0
 				current_path = path
@@ -676,7 +1038,7 @@ def play():
 				current_process = None
 			
 
-			cmd = ["ffplay", "-nodisp", "-autoexit"]
+			cmd = ["ffplay", "-nodisp", "-autoexit", "-volume", str(current_volume)]
 			if paused_offset and paused_offset > 0:
 				cmd += ["-ss", str(paused_offset)]
 			cmd += [path]
@@ -696,6 +1058,7 @@ def play():
 			playback_start_time = time.time() - paused_offset
 			is_paused = False
 		
+		ensure_audio_envelope(path)
 		print(f"Playing: {path} at {paused_offset:.2f}s")
 		return jsonify({"status": "playing", "path": path, "offset": paused_offset}), 200
 	except Exception as e:
@@ -742,7 +1105,7 @@ def resume():
 			if current_process and current_process.poll() is None:
 				return jsonify({"status": "already_playing"}), 200
 			
-			cmd = ["ffplay", "-nodisp", "-autoexit"]
+			cmd = ["ffplay", "-nodisp", "-autoexit", "-volume", str(current_volume)]
 			if paused_offset and paused_offset > 0:
 				cmd += ["-ss", str(paused_offset)]
 			cmd += [current_path]
@@ -806,10 +1169,12 @@ def status():
 
 		if current_duration:
 			position = min(position, current_duration)
+		levels = audio_levels_at(current_path, position)
 		return jsonify({
 			"status": state,
 			"position": round(position, 3),
 			"duration": current_duration,
+			"levels": levels,
 		}), 200
 
 
@@ -839,7 +1204,7 @@ def seek():
 			next_process = None
 			if was_playing:
 				next_process = subprocess.Popen(
-					["ffplay", "-nodisp", "-autoexit", "-ss", str(position), current_path],
+					["ffplay", "-nodisp", "-autoexit", "-volume", str(current_volume), "-ss", str(position), current_path],
 					stdin=subprocess.DEVNULL,
 					stdout=subprocess.DEVNULL,
 					stderr=None
@@ -860,6 +1225,47 @@ def seek():
 			paused_offset = position
 
 		return jsonify({"status": "ok", "position": round(position, 3)}), 200
+	except Exception as e:
+		return jsonify({"error": str(e)}), 500
+
+
+@app.route("/volume", methods=["GET"])
+def set_volume():
+	global current_process, current_volume, playback_start_time
+	volume = request.args.get("value", type=int)
+	if volume is None or not 0 <= volume <= 100:
+		return jsonify({"error": "Volume must be an integer between 0 and 100"}), 400
+
+	try:
+		with playback_lock:
+			previous_volume = current_volume
+			current_volume = volume
+			if current_process and current_process.poll() is None and not is_paused:
+				position = max(0.0, time.time() - playback_start_time) if playback_start_time else paused_offset
+				cmd = ["ffplay", "-nodisp", "-autoexit", "-volume", str(volume)]
+				if position > 0:
+					cmd += ["-ss", str(position)]
+				cmd.append(current_path)
+				try:
+					next_process = subprocess.Popen(
+						cmd,
+						stdin=subprocess.DEVNULL,
+						stdout=subprocess.DEVNULL,
+						stderr=None,
+					)
+				except Exception:
+					current_volume = previous_volume
+					raise
+				time.sleep(0.2)
+				if next_process.poll() is not None:
+					current_volume = previous_volume
+					return jsonify({"error": "ffplay exited while applying volume"}), 500
+				previous_process = current_process
+				terminate_playback_process(previous_process)
+				current_process = next_process
+				playback_start_time = time.time() - position
+
+		return jsonify({"status": "ok", "volume": current_volume}), 200
 	except Exception as e:
 		return jsonify({"error": str(e)}), 500
 

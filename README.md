@@ -10,11 +10,15 @@ A Roblox Voice Chat music player with a local Python backend. The Roblox UI requ
 ## Features
 
 - Load tracks from Spotify, YouTube, and Apple Music links.
-- Search by song title; searches use YouTube and load the first result.
+- Search by song title; choose from up to five YouTube results before downloading.
 - Play, pause, resume, stop, and skip tracks.
+- Adjust player volume, shuffle queued tracks, and repeat the current track or queue.
 - View album art, playback status, elapsed time, and duration.
+- See an audio-reactive visualizer based on decoded audio when `ffmpeg` is available.
 - Seek through a track with the timeline when its duration is available.
-- Queue tracks, play a queued track immediately, move it up or down, remove it, or clear the queue. The next queued track starts when playback finishes.
+- Queue tracks, play a queued track immediately, move it up or down, remove it, or clear the queue. The queue is saved locally when file persistence is available.
+- Review and replay up to 30 recently played tracks.
+- See search/download progress, cancel an active request, and retry failed requests.
 - Switch between Spotify, YouTube, Apple Music, and Auto link detection.
 - Choose a UI theme: Midnight, Ocean, Sunset, or Light.
 - Manage the chat-command whitelist and Python server address in **About & Settings**.
@@ -24,7 +28,7 @@ A Roblox Voice Chat music player with a local Python backend. The Roblox UI requ
 
 - Windows desktop
 - Python and the packages listed in [`requirements.txt`](./requirements.txt)
-- FFmpeg tools, including **ffplay** for playback. **ffprobe** is recommended for accurate track durations.
+- FFmpeg tools, including **ffplay** for playback and **ffmpeg** for the audio-reactive visualizer. **ffprobe** is recommended for accurate track durations.
 - A Roblox client/executor with HTTP request support
 - Optional: VB-Audio Virtual Cable (or a comparable virtual audio cable) to route audio to the Roblox microphone
 - Optional: Spotify Developer credentials to load Spotify links
@@ -41,12 +45,13 @@ python -m pip install -r requirements.txt
 
 ### 2. Install FFmpeg
 
-Install FFmpeg for Windows and make sure `ffplay` is available on your `PATH`. `ffprobe` is optional, but enables duration detection from downloaded audio files.
+Install FFmpeg for Windows and make sure `ffplay` and `ffmpeg` are available on your `PATH`. The player still works without `ffmpeg`, but its audio-reactive visualizer will remain inactive. `ffprobe` is optional, but enables duration detection from downloaded audio files.
 
 Verify the tools in PowerShell:
 
 ```powershell
 ffplay -version
+ffmpeg -version
 ffprobe -version
 ```
 
@@ -79,7 +84,15 @@ The server's address can also be changed in **About & Settings → Settings** in
 
 ### 5. Run the Roblox UI
 
-Run `main.lua` in a compatible desktop environment with HTTP requests enabled. The player checks the Python server before enabling playback controls.
+Run `main.lua` in a compatible desktop environment with HTTP requests enabled. The player checks the Python server before enabling playback controls. The startup flow no longer fetches or executes a third-party startup script.
+
+The maintained client source is split into ordered sections under `client/`. After editing them, rebuild the single-file payload with:
+
+```powershell
+python build_client.py
+```
+
+Use `python build_client.py --check` to verify that the published `main.lua` matches the source sections. The loader continues to fetch `main.lua`.
 
 The published loadstring is:
 
@@ -105,7 +118,8 @@ Device names or Windows sound settings may vary. Do not play disruptive or inapp
 ### Load and play tracks
 
 - Paste a supported Spotify, YouTube, or Apple Music link into the input and select **Load**. The player detects the link type automatically; the **Auto** mode can also be selected.
-- Type a song title and select **Load** to search YouTube. The backend downloads the first result.
+- Type a song title and select **Load** to search YouTube. Choose one of up to five results to download and play or add to the queue.
+- While a search, download, or link fetch is running, **Cancel** stops the active request. **Retry** appears if the request fails or is cancelled.
 - If a track is already playing, newly loaded tracks are added to the queue. Otherwise, the track is loaded and can be started with **Play**.
 
 Spotify links provide metadata through Spotify and use the backend's YouTube audio lookup for playback; this project does not stream audio from Spotify. Apple Music is used for metadata lookup, and playback audio is fetched separately by the backend.
@@ -119,8 +133,12 @@ Spotify links provide metadata through Spotify and use the backend's YouTube aud
 | Skip | Stop the current track and play the next queued track |
 | Timeline | Click or drag to seek when a duration is known |
 | Queue | Open or close the queue panel |
+| Volume | Adjust player volume in **About & Settings → Interface** |
+| Shuffle | Toggle random selection of the next queued track |
+| Repeat | Cycle through off, repeat queue, and repeat current track |
 
 Seeking restarts `ffplay` at the chosen position. Track duration is read from the downloaded audio with `ffprobe` when available, or uses source metadata as a fallback. If no duration is known, the timeline cannot seek.
+Changing volume also restarts `ffplay` at the current position so the new level takes effect; this may cause a brief audio interruption.
 
 ### Queue
 
@@ -128,13 +146,15 @@ Seeking restarts `ffplay` at the chosen position. Track duration is read from th
 - Select **Play** on an item to play it immediately.
 - Use **↑ / ↓** to reorder items.
 - Use **×** to remove one item, or **Clear** to empty the queue.
-- Queued items are held in memory and are cleared when the script is restarted.
+- Select **History** in the queue panel to review and replay recent tracks.
+- Queue and history are saved to `MusicBot_Queue.json` and `MusicBot_History.json` when file persistence is available. If persistence is unavailable, the lists last only for the current script session.
 
 ### About & Settings
 
 Open the **About & Settings** panel from the player header:
 
 - **Appearance:** choose Midnight, Ocean, Sunset, or Light. The selected theme is saved locally when file persistence is available.
+- **Interface:** set playback volume. Volume changes apply to the backend player and persist in the local settings file.
 - **Python server:** enter the server base URL, select **Test** to check its `/health` endpoint, and select **Save** to use and persist it. Example: `http://localhost:5000`.
 - **Whitelist manager:** add usernames or UserIds permitted to use chat commands, and remove entries from the list. The local player is always permitted. Whitelist changes are saved to `MusicBot_Whitelist.json` when file persistence is available.
 
@@ -196,6 +216,8 @@ The whitelist is managed locally in the player settings. Commands depend on the 
 
 ```text
 main.lua             Roblox player UI and controls
+client/              Ordered client source sections used to build main.lua
+build_client.py      Rebuilds the single-file Roblox client payload
 spotify_server.py    Flask backend for metadata, downloads, playback, and local file serving
 start_server.py      Startup updater and launcher for spotify_server.py
 spotify_backend.py   Standalone backend script
@@ -203,6 +225,8 @@ loadstring.lua       Loader script
 requirements.txt     Python dependencies
 files/               Downloaded audio and cached album art (created by the backend)
 .env                 Optional Spotify credentials (create locally; do not share)
+MusicBot_Queue.json  Locally persisted queue (created when file persistence is available)
+MusicBot_History.json Locally persisted playback history (created when file persistence is available)
 ```
 
 ## Support
