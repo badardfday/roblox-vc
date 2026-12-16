@@ -598,27 +598,33 @@ def fetch_song_data_apple(apple_music_link):
 def get_ydl_opts(quiet=False):
 	"""Get common yt-dlp options"""
 	cookie_file = Path(__file__).parent / "cookies.txt"
-	return {
+	options = {
 		"format": "bestaudio[ext=m4a]/bestaudio/best",
 		"quiet": quiet,
 		"no_warnings": quiet,
-		"socket_timeout": 30,
-		"http_headers": {
-			"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-			"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-			"Accept-Language": "en-US,en;q=0.5",
-			"Accept-Encoding": "gzip, deflate",
-			"Connection": "keep-alive",
-			"Upgrade-Insecure-Requests": "1",
-			"Sec-Fetch-Dest": "document",
-			"Sec-Fetch-Mode": "navigate",
-			"Sec-Fetch-Site": "none",
-			"Cache-Control": "max-age=0"
-		},
-		"cookiefile": str(cookie_file) if cookie_file.exists() else None,
+		"socket_timeout": 10,
 		"skip_unavailable_fragments": True,
-		"extractor_args": {"youtube": {"skip": ["hls", "dash"], "player_client": ["web", "android"]}},
 	}
+	if cookie_file.exists():
+		options["cookiefile"] = str(cookie_file)
+
+	js_runtimes = {}
+	for runtime in ("deno", "node"):
+		runtime_path = shutil.which(runtime)
+		if runtime_path:
+			js_runtimes[runtime] = {"path": runtime_path}
+	if js_runtimes:
+		options["js_runtimes"] = js_runtimes
+
+	return options
+
+
+def get_ydl_metadata_opts(quiet=False):
+	"""Get yt-dlp options for metadata lookups that do not need a media format."""
+	options = get_ydl_opts(quiet=quiet)
+	options.pop("format")
+	options["ignore_no_formats_error"] = True
+	return options
 
 
 def download_audio(video_id, search_query=None, is_url=False, job=None):
@@ -699,7 +705,9 @@ def download_image(image_url):
 
 def search_youtube_candidates(query, job):
 	update_job(job, stage="Searching YouTube", progress=None)
-	with yt_dlp.YoutubeDL(get_ydl_opts(quiet=True)) as ydl:
+	search_options = get_ydl_metadata_opts(quiet=True)
+	search_options["extract_flat"] = "in_playlist"
+	with yt_dlp.YoutubeDL(search_options) as ydl:
 		info = ydl.extract_info(f"ytsearch5:{query}", download=False)
 	entries = (info or {}).get("entries") or []
 	results = []
@@ -724,7 +732,7 @@ def download_selected_video(video_id, job, video=None):
 	video_url = f"https://www.youtube.com/watch?v={video_id}"
 	update_job(job, stage="Preparing selected result", progress=None)
 	if video is None:
-		with yt_dlp.YoutubeDL(get_ydl_opts(quiet=True)) as ydl:
+		with yt_dlp.YoutubeDL(get_ydl_metadata_opts(quiet=True)) as ydl:
 			video = ydl.extract_info(video_url, download=False)
 	if not video:
 		raise ValueError("Could not load the selected YouTube result")
@@ -754,7 +762,7 @@ def fetch_link_job(source, link, job):
 	if source == "youtube":
 		update_job(job, stage="Reading YouTube video", progress=None)
 		url = clean_youtube_url(link)
-		with yt_dlp.YoutubeDL(get_ydl_opts(quiet=True)) as ydl:
+		with yt_dlp.YoutubeDL(get_ydl_metadata_opts(quiet=True)) as ydl:
 			video = ydl.extract_info(url, download=False)
 		if not video or not video.get("id"):
 			raise ValueError("Could not fetch YouTube video information")
@@ -945,7 +953,7 @@ def youtube_fetch():
 	try:
 		print(f"Fetching YouTube video: {link}")
 		
-		ydl_opts = get_ydl_opts(quiet=False)
+		ydl_opts = get_ydl_metadata_opts(quiet=False)
 		
 		try:
 			with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -1163,6 +1171,8 @@ def status():
 		elif current_process.poll() is None:
 			state = "playing"
 			position = max(0.0, time.time() - playback_start_time) if playback_start_time else paused_offset
+			if current_duration and position >= current_duration:
+				state = "finished"
 		else:
 			state = "finished"
 			position = current_duration or (max(0.0, time.time() - playback_start_time) if playback_start_time else paused_offset)
@@ -1280,7 +1290,7 @@ def search():
 	try:
 		print(f"Searching for: {query}")
 		
-		ydl_opts = get_ydl_opts(quiet=False)
+		ydl_opts = get_ydl_metadata_opts(quiet=False)
 		
 		try:
 			with yt_dlp.YoutubeDL(ydl_opts) as ydl:

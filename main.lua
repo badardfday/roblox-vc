@@ -2974,13 +2974,16 @@ end
 
 function startPlaybackMonitor()
 	local gen = playbackGeneration
+	local pollCount = 0
 	if playbackMonitor then
 		pcall(function() task.cancel(playbackMonitor) end)
 		playbackMonitor = nil
 	end
 	playbackMonitor = task.spawn(function()
 		while alive and (isPlaying or isPaused) and gen == playbackGeneration do
-			local ok, res = pcall(function() return game:HttpGet(CONFIG.pythonServer .. ENDPOINTS.status) end)
+			pollCount = pollCount + 1
+			local statusUrl = CONFIG.pythonServer .. ENDPOINTS.status .. "?poll=" .. pollCount
+			local ok, res = pcall(function() return game:HttpGet(statusUrl) end)
 			if not alive or gen ~= playbackGeneration then break end
 			local sd
 			local decoded = ok and res and pcall(function() sd = HttpService:JSONDecode(res) end)
@@ -3258,15 +3261,22 @@ local function seekPlayback(position)
 	setStatus("Seeked to " .. formatTime(playbackElapsed), C.success)
 end
 
-progTrack.InputBegan:Connect(function(input)
+track(UserInputService.InputBegan, function(input)
 	local inputType = input.UserInputType
 	if inputType ~= Enum.UserInputType.MouseButton1 and inputType ~= Enum.UserInputType.Touch then return end
 	if not (isPlaying or isPaused) then return end
 	if not currentSongData or not getDuration() then return end
+	local position = input.Position
+	local trackPosition = progTrack.AbsolutePosition
+	local trackSize = progTrack.AbsoluteSize
+	if position.X < trackPosition.X or position.X > trackPosition.X + trackSize.X
+		or position.Y < trackPosition.Y or position.Y > trackPosition.Y + trackSize.Y then
+		return
+	end
 	isScrubbing = true
 	scrubInputType = inputType
 	scrubOriginalPosition = playbackElapsed
-	updateSeekPreview(input.Position.X)
+	updateSeekPreview(position.X)
 end)
 
 track(UserInputService.InputChanged, function(input)
@@ -3284,9 +3294,19 @@ track(UserInputService.InputEnded, function(input)
 end)
 
 function stopSong()
+	if not THEME.requireBackend() then return false end
+	local ok, response = pcall(function() return game:HttpGet(CONFIG.pythonServer .. ENDPOINTS.stop) end)
+	local decoded, data
+	if ok and response then
+		decoded, data = pcall(function() return HttpService:JSONDecode(response) end)
+	end
+	if not ok or not decoded or type(data) ~= "table" or data.status ~= "stopped" then
+		local errorMessage = type(data) == "table" and data.error or "Backend did not confirm stop"
+		setStatus("Failed to stop playback: " .. tostring(errorMessage), C.error)
+		return false
+	end
+
 	playbackGeneration = playbackGeneration + 1
-	if not THEME.requireBackend() then return end
-	pcall(function() game:HttpGet(CONFIG.pythonServer .. ENDPOINTS.stop) end)
 	isScrubbing = false
 	isPlaying       = false
 	isPaused        = false
@@ -3295,6 +3315,7 @@ function stopSong()
 	setTransportUI("idle")
 	setIdleUI()
 	setStatus("Stopped playback", C.success)
+	return true
 end
 
 function skipSong()
@@ -3383,9 +3404,14 @@ startBackgroundJob = function(params, label, onComplete)
 			return
 		end
 
+		local consecutivePollErrors = 0
+		local pollCount = 0
 		while alive and activeLoad == state do
-			local job, pollError = fetchJobJson(CONFIG.pythonServer .. ENDPOINTS.jobs .. state.jobId)
+			pollCount = pollCount + 1
+			local pollUrl = CONFIG.pythonServer .. ENDPOINTS.jobs .. state.jobId .. "?poll=" .. pollCount
+			local job, pollError = fetchJobJson(pollUrl)
 			if job then
+				consecutivePollErrors = 0
 				if job.status == "completed" then
 					finish(nil, job.result)
 					return
@@ -3408,6 +3434,16 @@ startBackgroundJob = function(params, label, onComplete)
 					end
 				end
 			elseif pollError then
+				local pollErrorText = tostring(pollError):lower()
+				if pollErrorText:find("404", 1, true) or pollErrorText:find("job not found", 1, true) then
+					finish("Request expired (backend may have restarted). Select Retry.")
+					return
+				end
+				consecutivePollErrors = consecutivePollErrors + 1
+				if consecutivePollErrors >= 10 then
+					finish("Lost connection while checking request. Select Retry.")
+					return
+				end
 				setStatus("Waiting for Python server...", C.warn)
 			end
 			task.wait(0.5)
@@ -3568,8 +3604,9 @@ local function handleChatCommand(speaker, message, speakerPlayer)
 		end
 	elseif lower == "!stop" then
 		if not isPlayerWhitelisted(speaker, speakerPlayer) then notWL(); return end
-		stopSong()
-		pcall(function() safeSendChat("⏹ Stopped playback.") end)
+		if stopSong() then
+			pcall(function() safeSendChat("⏹ Stopped playback.") end)
+		end
 	elseif lower == "!pause" then
 		if not isPlayerWhitelisted(speaker, speakerPlayer) then notWL(); return end
 		pauseSong()

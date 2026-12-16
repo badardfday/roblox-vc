@@ -43,6 +43,8 @@ From the project folder, run:
 python -m pip install -r requirements.txt
 ```
 
+YouTube extraction uses yt-dlp's JavaScript challenge support. Install Deno (recommended) or Node.js and ensure it is on `PATH`; the backend detects either runtime when it starts.
+
 ### 2. Install FFmpeg
 
 Install FFmpeg for Windows and make sure `ffplay` and `ffmpeg` are available on your `PATH`. The player still works without `ffmpeg`, but its audio-reactive visualizer will remain inactive. `ffprobe` is optional, but enables duration detection from downloaded audio files.
