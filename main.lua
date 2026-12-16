@@ -2179,7 +2179,21 @@ local function toggleCredits(visible)
 end
 
 closeCreditsBtn.MouseButton1Click:Connect(function() toggleCredits(false) end)
-modalBackdrop.MouseButton1Click:Connect(function() toggleCredits(false) end)
+track(UserInputService.InputBegan, function(input)
+	if not creditsModal.Visible then return end
+	if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then
+		return
+	end
+
+	local position = input.Position
+	local modalPosition = creditsModal.AbsolutePosition
+	local modalSize = creditsModal.AbsoluteSize
+	local insideModal = position.X >= modalPosition.X
+		and position.X <= modalPosition.X + modalSize.X
+		and position.Y >= modalPosition.Y
+		and position.Y <= modalPosition.Y + modalSize.Y
+	if not insideModal then toggleCredits(false) end
+end)
 creditsButton.MouseButton1Click:Connect(function() toggleCredits(not creditsModal.Visible) end)
 serverPill.MouseButton1Click:Connect(function()
 	if not creditsModal.Visible then toggleCredits(true) end
