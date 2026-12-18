@@ -166,14 +166,6 @@ The server's address can also be changed in **About & Settings → Settings** in
 
 Run `main.lua` in a compatible desktop environment with HTTP requests enabled. The player checks the Python server before enabling playback controls. The startup flow no longer fetches or executes a third-party startup script.
 
-The maintained client source is split into ordered sections under `client/`. After editing them, rebuild the single-file payload with:
-
-```powershell
-python build_client.py
-```
-
-Use `python build_client.py --check` to verify that the published `main.lua` matches the source sections. The loader continues to fetch `main.lua`.
-
 The published loadstring is:
 
 ```lua
@@ -296,8 +288,6 @@ The whitelist is managed locally in the player settings. Commands depend on the 
 
 ```text
 main.lua             Roblox player UI and controls
-client/              Ordered client source sections used to build main.lua
-build_client.py      Rebuilds the single-file Roblox client payload
 spotify_server.py    Flask backend for metadata, downloads, playback, and local file serving
 start_server.py      Startup updater and launcher for spotify_server.py
 spotify_backend.py   Standalone backend script
