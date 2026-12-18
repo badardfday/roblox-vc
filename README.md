@@ -45,6 +45,84 @@ python -m pip install -r requirements.txt
 
 YouTube extraction uses yt-dlp's JavaScript challenge support. Install Deno (recommended) or Node.js and ensure it is on `PATH`; the backend detects either runtime when it starts.
 
+YouTube may require signed-in browser cookies when an account or IP/session is bot-challenged. To let the backend read browser cookies, close the browser completely and set the optional environment variables before starting the server.
+
+#### Firefox
+
+List profile folders:
+
+```powershell
+Get-ChildItem "$env:APPDATA\Mozilla\Firefox\Profiles"
+```
+
+Then use a profile folder name from that output:
+
+```powershell
+$env:YOUTUBE_COOKIES_BROWSER = "firefox"
+$env:YOUTUBE_COOKIES_PROFILE = "o0sv97yk.default-release"
+python spotify_server.py
+```
+
+#### Chrome
+
+Close Chrome, then inspect profiles:
+
+```powershell
+Get-ChildItem "$env:LOCALAPPDATA\Google\Chrome\User Data" -Directory |
+	Where-Object Name -Match '^(Default|Profile )'
+```
+
+Set the browser and, if needed, the profile:
+
+```powershell
+$env:YOUTUBE_COOKIES_BROWSER = "chrome"
+$env:YOUTUBE_COOKIES_PROFILE = "Default"
+python spotify_server.py
+```
+
+For a named profile, use its folder name, such as `Profile 1`. Chrome may require the browser's encryption/keyring configuration to remain accessible to yt-dlp.
+
+#### Microsoft Edge
+
+Close Edge, then inspect profiles:
+
+```powershell
+Get-ChildItem "$env:LOCALAPPDATA\Microsoft\Edge\User Data" -Directory |
+	Where-Object Name -Match '^(Default|Profile )'
+```
+
+Set the browser and, if needed, the profile:
+
+```powershell
+$env:YOUTUBE_COOKIES_BROWSER = "edge"
+$env:YOUTUBE_COOKIES_PROFILE = "Default"
+python spotify_server.py
+```
+
+For a named profile, use its folder name, such as `Profile 1`.
+
+The browser and profile names are passed to yt-dlp. Profile syntax and exact profile paths can vary by OS and browser version. Test extraction before starting the server:
+
+```powershell
+py -m yt_dlp --cookies-from-browser firefox --js-runtimes node --remote-components ejs:npm --simulate "https://www.youtube.com/watch?v=VIDEO_ID"
+```
+
+Replace `firefox` with `chrome` or `edge`, and add `:$env:YOUTUBE_COOKIES_PROFILE` when an explicit profile is required.
+
+To use exported cookies instead, save a Netscape-format `cookies.txt` beside `spotify_server.py` and restart the backend:
+
+```text
+cookies.txt
+```
+
+Test it directly:
+
+```powershell
+py -m yt_dlp --cookies cookies.txt --js-runtimes node --remote-components ejs:npm --simulate "https://www.youtube.com/watch?v=VIDEO_ID"
+```
+
+`cookies.txt` takes precedence over browser-cookie settings. Cookies are authentication secrets: keep them private, do not commit or share them, and close browser sessions or revoke cookies if they are no longer needed. Browser-cookie support may fail if the browser locks its database or if YouTube rejects the session; Firefox, Chrome, Edge, or a browser export is not guaranteed to work for every account/IP.
+
 ### 2. Install FFmpeg
 
 Install FFmpeg for Windows and make sure `ffplay` and `ffmpeg` are available on your `PATH`. The player still works without `ffmpeg`, but its audio-reactive visualizer will remain inactive. `ffprobe` is optional, but enables duration detection from downloaded audio files.

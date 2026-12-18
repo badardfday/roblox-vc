@@ -604,9 +604,20 @@ def get_ydl_opts(quiet=False):
 		"no_warnings": quiet,
 		"socket_timeout": 10,
 		"skip_unavailable_fragments": True,
+		"remote_components": ["ejs:npm"],
 	}
 	if cookie_file.exists():
 		options["cookiefile"] = str(cookie_file)
+	else:
+		cookie_browser = os.getenv("YOUTUBE_COOKIES_BROWSER", "").strip()
+		cookie_profile = os.getenv("YOUTUBE_COOKIES_PROFILE", "").strip()
+		if cookie_browser:
+			options["cookiesfrombrowser"] = (
+				cookie_browser,
+				cookie_profile or None,
+				None,
+				None,
+			)
 
 	js_runtimes = {}
 	for runtime in ("deno", "node"):
